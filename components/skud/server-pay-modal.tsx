@@ -66,9 +66,9 @@ export function ServerPayModal() {
           <span className="inline-flex size-12 items-center justify-center rounded-full bg-primary/15 text-primary">
             <CreditCard className="size-6" aria-hidden="true" />
           </span>
-          <DialogTitle className="text-xl font-extrabold text-white">Insufficient funds</DialogTitle>
+          <DialogTitle className="text-xl font-extrabold text-white">Payment required</DialogTitle>
           <DialogDescription className="text-white/55">
-            The payment method on file has insufficient funds.
+            Please address the outstanding balance on your account.
           </DialogDescription>
         </DialogHeader>
         <div className="mt-4 divide-y divide-white/10 border-y border-white/10 text-sm">
