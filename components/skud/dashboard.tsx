@@ -21,6 +21,7 @@ import {
 import { clearStoredAccount, loadStoredAccount } from './mt5-session'
 import { clearClientSessionId, loadClientSessionId } from './client-session'
 import { DerivMark } from './deriv-logo'
+import { MaintenanceModal } from './maintenance-modal'
 import { Mt5ConnectDialog } from './mt5-connect'
 
 const DEFAULT_MENTOR_ID = 'SkudTurbo'
@@ -244,6 +245,8 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
       </nav>
 
       <Mt5ConnectDialog open={accountDialogOpen} onOpenChange={setAccountDialogOpen} preview={preview} />
+
+      <MaintenanceModal />
 
       <Dialog open={accountSheetOpen} onOpenChange={setAccountSheetOpen}>
         <DialogContent className="top-auto bottom-3 left-3 right-3 max-h-[82dvh] w-auto translate-x-0 translate-y-0 overflow-y-auto rounded-t-xl border-white/10 bg-[#111114] p-5 text-white sm:top-1/2 sm:bottom-auto sm:left-1/2 sm:right-auto sm:max-w-md sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-md sm:p-6">
