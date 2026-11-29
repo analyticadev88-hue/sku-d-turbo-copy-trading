@@ -2,12 +2,84 @@
 # terminals is launched at boot; press Enter in the bridge window to launch
 # the next batch once the current one has been reviewed.
 #
-# Usage:
-#   .\start-bridge-batch.ps1              # batches of 10
-#   .\start-bridge-batch.ps1 -BatchSize 5 # smaller batches
+# Modes:
+#   .\start-bridge-batch.ps1                     # batches of 10, oldest accounts first
+#   .\start-bridge-batch.ps1 -BatchSize 5        # smaller batches
+#   .\start-bridge-batch.ps1 -Reverse            # batches of 10, newest accounts first
+#   .\start-bridge-batch.ps1 -Single             # prompt for one MT5 login, launch only it
+#   .\start-bridge-batch.ps1 -Single -Login 123456
+#
+# -Single goes through the already-running bridge when there is one, so one
+# account can be launched without restarting the bridge or touching other
+# terminals. With no bridge running it boots the bridge in single-launch mode
+# (nothing starts automatically) and keeps prompting for logins in the bridge
+# window. Unknown or deactivated logins are refused.
 param(
-  [int]$BatchSize = 10
+  [int]$BatchSize = 10,
+  [switch]$Reverse,
+  [switch]$Single,
+  [string]$Login
 )
 
-$env:SKUD_BOOT_BATCH_SIZE = [string]$BatchSize
+$ErrorActionPreference = 'Stop'
+
+if ($Reverse -and $Single) {
+    throw 'Choose either -Reverse or -Single, not both.'
+}
+
+if (-not $Single) {
+    $env:SKUD_BOOT_BATCH_SIZE = [string]$BatchSize
+    if ($Reverse) { $env:SKUD_BOOT_ORDER = 'desc' }
+    & $PSScriptRoot\start-bridge.ps1 @args
+    return
+}
+
+# --- Single-launch mode ---
+if (-not $Login) {
+    $Login = Read-Host 'MT5 login to launch'
+}
+$Login = $Login.Trim()
+if ($Login -notmatch '^\d{4,20}$') {
+    throw 'Enter a valid MT5 login (4-20 digits).'
+}
+
+$port = if ($env:SKUD_PORT) { $env:SKUD_PORT } else { '8765' }
+$secretsPath = Join-Path (Join-Path $env:ProgramData 'SkuD') 'bridge-key.dpapi'
+if (Test-Path $secretsPath) {
+    $secure = ConvertTo-SecureString -String ((Get-Content -Raw -Path $secretsPath).Trim())
+    $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+    try {
+        $bridgeKey = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer)
+    } finally {
+        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer)
+    }
+    try {
+        $result = Invoke-RestMethod -Method Post `
+            -Uri "http://127.0.0.1:$port/v1/accounts/$Login/launch" `
+            -Headers @{ Authorization = "Bearer $bridgeKey" } `
+            -TimeoutSec 30
+        if ($result.launched) {
+            Write-Host "Terminal launch requested for ${Login}: $($result.message)" -ForegroundColor Green
+            Write-Host 'Watch the admin Connected tab for the terminal process, EA heartbeat, and broker login.'
+        } else {
+            Write-Host "The bridge could not launch ${Login}: $($result.message)" -ForegroundColor Red
+        }
+        return
+    } catch {
+        if ($_.Exception.Response) {
+            # A running bridge refused the launch (unknown or deactivated login).
+            $detail = $_.ErrorDetails.Message
+            try {
+                $parsed = $detail | ConvertFrom-Json
+                $detail = if ($parsed.error) { $parsed.error } elseif ($parsed.message) { $parsed.message } else { $detail }
+            } catch {}
+            throw "Bridge refused the launch of ${Login}: $detail"
+        }
+        Write-Host 'No bridge is listening; starting one in single-launch mode.' -ForegroundColor DarkGray
+    }
+}
+
+$env:SKUD_BOOT_SINGLE = '1'
+$env:SKUD_BOOT_SINGLE_LOGIN = $Login
+$env:SKUD_BOOT_BATCH_SIZE = '0'
 & $PSScriptRoot\start-bridge.ps1 @args

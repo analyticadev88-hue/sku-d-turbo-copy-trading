@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import tempfile
 import threading
@@ -277,6 +278,19 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual([item["login"] for item in result["results"]], ["123456", "654321"])
         ensure.assert_called_once()
         self.assertEqual(ensure.call_args.args[0]["login"], "654321")
+
+    def test_manual_reconcile_launches_newest_first_when_boot_order_desc(self):
+        self.provision("123456")
+        self.provision("654321")
+
+        with patch.dict(os.environ, {"SKUD_BOOT_ORDER": "desc"}), \
+             patch.object(bridge.tm, "running_logins", return_value=set()), \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")):
+            status, body = self.request("/v1/terminals/reconcile", "POST", BRIDGE_KEY)
+
+        result = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertEqual([item["login"] for item in result["results"]], ["654321", "123456"])
 
     def test_manual_reconcile_requires_bridge_authentication(self):
         with patch.object(bridge.tm, "ensure_terminal") as ensure:
@@ -986,6 +1000,23 @@ class BridgeTests(unittest.TestCase):
             third = bridge.launch_missing_batch(2)
             self.assertEqual(third["launch_requested"], 0)
             self.assertEqual(third["already_running"], 3)
+
+    def test_single_launch_prompt_launches_only_that_account(self):
+        self.provision(login="111111", mentor_id="mentor-skud-01")
+        self.provision(login="222222", mentor_id="mentor-skud-01")
+        with patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure:
+            bridge._launch_single_login("222222")
+        ensure.assert_called_once()
+        self.assertEqual(ensure.call_args.args[0]["login"], "222222")
+
+    def test_single_launch_prompt_rejects_unknown_or_inactive(self):
+        self.provision(login="111111", mentor_id="mentor-skud-01")
+        with bridge.db_session() as db:
+            db.execute("UPDATE accounts SET is_active=0 WHERE login='111111'")
+        with patch.object(bridge.tm, "ensure_terminal") as ensure:
+            bridge._launch_single_login("111111")
+            bridge._launch_single_login("999999")
+        ensure.assert_not_called()
 
     def test_mentor_open_event_scales_follower_volumes(self):
         self.register_mentor()

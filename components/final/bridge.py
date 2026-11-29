@@ -563,11 +563,17 @@ def scale_follower_volume(db: sqlite3.Connection, follower: sqlite3.Row, symbol:
     return round(scaled, 8)
 
 
+def _boot_order() -> str:
+    """Terminal bring-up order: oldest accounts first by default; the batch
+    script's -Reverse switch sets SKUD_BOOT_ORDER=desc for newest first."""
+    return "DESC" if os.environ.get("SKUD_BOOT_ORDER", "").strip().lower() == "desc" else "ASC"
+
+
 def reconcile_missing_terminals() -> dict:
     """Launch active accounts whose managed MT5 terminal is not currently running."""
     running = tm.running_logins(ttl=0)
     with db_session() as db:
-        rows = db.execute("SELECT * FROM accounts WHERE is_active=1").fetchall()
+        rows = db.execute(f"SELECT * FROM accounts WHERE is_active=1 ORDER BY created_at {_boot_order()}").fetchall()
     results = []
     for row in rows:
         login = row["login"]
@@ -603,7 +609,7 @@ def launch_missing_batch(limit: int) -> dict:
     """
     running = tm.running_logins(ttl=0)
     with db_session() as db:
-        rows = db.execute("SELECT * FROM accounts WHERE is_active=1").fetchall()
+        rows = db.execute(f"SELECT * FROM accounts WHERE is_active=1 ORDER BY created_at {_boot_order()}").fetchall()
     results = []
     remaining = 0
     budget = max(1, int(limit))
@@ -1754,6 +1760,24 @@ def _run_batch(batch_size: int) -> None:
         )
 
 
+def _launch_single_login(login: str) -> None:
+    """Launch one account's terminal by login, refusing unknown or deactivated
+    accounts. Used by the single-launch bring-up mode."""
+    with db_session() as db:
+        account = db.execute("SELECT * FROM accounts WHERE login=?", (login,)).fetchone()
+    if not account:
+        LOG.warning("Single launch: no account is registered with login %s.", login)
+        return
+    if not account["is_active"]:
+        LOG.warning("Single launch: account %s is deactivated. Reconnect it from the app first.", login)
+        return
+    ok, message = tm.ensure_terminal(dict(account))
+    if ok:
+        LOG.info("Single launch for login %s: %s", login, message)
+    else:
+        LOG.error("Single launch for login %s failed: %s", login, message)
+
+
 def _batch_loop(batch_size: int) -> None:
     _run_batch(batch_size)
     while True:
@@ -1762,6 +1786,22 @@ def _batch_loop(batch_size: int) -> None:
         except EOFError:
             return
         _run_batch(batch_size)
+
+
+def _single_launch_loop(initial_login: str = "") -> None:
+    if initial_login:
+        _launch_single_login(initial_login)
+    while True:
+        try:
+            entered = input("Type an MT5 login to launch only that terminal: ").strip()
+        except EOFError:
+            return
+        if not entered:
+            continue
+        if not entered.isdigit():
+            LOG.warning("Single launch: %r is not a valid MT5 login (digits only).", entered)
+            continue
+        _launch_single_login(entered)
 
 
 def main() -> None:
@@ -1778,7 +1818,12 @@ def main() -> None:
     server = ThreadingHTTPServer((host, port), BridgeHandler)
     LOG.info("SkuD bridge listening at http://%s:%d", host, port)
     batch_size = int(os.environ.get("SKUD_BOOT_BATCH_SIZE", "0") or "0")
-    if batch_size > 0:
+    single_mode = os.environ.get("SKUD_BOOT_SINGLE", "0") == "1"
+    single_login = os.environ.get("SKUD_BOOT_SINGLE_LOGIN", "").strip()
+    if single_mode:
+        LOG.info("Single-launch mode: no terminals start automatically; type MT5 logins in this window.")
+        threading.Thread(target=_single_launch_loop, args=(single_login,), daemon=True).start()
+    elif batch_size > 0:
         LOG.info("Batch bring-up enabled (%d per batch). First batch starts now; press Enter for the next.", batch_size)
         threading.Thread(target=_batch_loop, args=(batch_size,), daemon=True).start()
     elif os.environ.get("SKUD_RECONCILE_ON_BOOT", "1") == "1":
