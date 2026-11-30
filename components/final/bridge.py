@@ -45,6 +45,12 @@ LOGIN_RE = re.compile(r"^\d{4,20}$")
 MENTOR_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
 HEARTBEAT_STALE_SEC = 30
 CLOSE_STATUSES = {"closed", "failed"}
+# Queued orders older than this are expired instead of executed: a copy trade
+# filled much later is a stale trade at a price the mentor never saw. Sized to
+# cover boot bring-up stagger and terminal restarts across ~80 instances.
+ORDER_TTL_SECONDS = float(os.environ.get("SKUD_ORDER_TTL_SECONDS", "300"))
+# Orders/closes claimed by an EA that then died are swept after this long.
+CLAIM_TIMEOUT_SECONDS = float(os.environ.get("SKUD_CLAIM_TIMEOUT_SECONDS", "300"))
 _DB_INIT_LOCK = threading.Lock()
 _INITIALIZED_DB_PATHS: set[str] = set()
 
@@ -707,8 +713,13 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
         self.end_headers()
-        if body:
-            self.wfile.write(body)
+        try:
+            if body:
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # The client (EA, Caddy, or a browser) hung up before the response
+            # was written. The request itself was already processed.
+            self.close_connection = True
 
     def _read_json(self) -> object:
         length = int(self.headers.get("Content-Length", "0"))
@@ -730,25 +741,44 @@ class BridgeHandler(BaseHTTPRequestHandler):
             credentials_changed = (
                 existing["password"] != mentor["password"] or existing["server"] != mentor["server"]
             )
-            if credentials_changed or not existing["is_active"]:
+            folder_path = existing["folder_path"]
+            with db_session() as db:
+                slot_recycled = not existing["is_active"] and db.execute(
+                    "SELECT 1 FROM accounts WHERE folder_path=? AND is_active=1 AND login<>?",
+                    (folder_path, mentor["login"]),
+                ).fetchone() is not None
+            if slot_recycled:
+                # The old slot now belongs to another active account; claim a
+                # free one rather than stopping or sharing that terminal.
+                with db_session() as db:
+                    used = {
+                        row[0] for row in db.execute(
+                            "SELECT folder_path FROM accounts WHERE is_active=1 "
+                            "AND folder_path IS NOT NULL AND folder_path != ''"
+                        )
+                    }
+                try:
+                    folder_path = str(tm.assign_slot(used))
+                except RuntimeError:
+                    return None
+            elif credentials_changed or not existing["is_active"]:
                 try:
                     tm.stop_account_terminal(existing["folder_path"])
                 except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
                     raise RuntimeError(
                         f"Could not stop the previous MT5 terminal before updating credentials: {error}"
                     ) from error
-            folder_path = existing["folder_path"]
             with db_session() as db:
                 db.execute(
-                    "UPDATE accounts SET password=?,server=?,mentor_id=?,role='mentor',is_active=1,updated_at=? "
+                    "UPDATE accounts SET password=?,server=?,folder_path=?,mentor_id=?,role='mentor',is_active=1,updated_at=? "
                     "WHERE login=?",
-                    (mentor["password"], mentor["server"], mentor["mentor_id"], now, mentor["login"]),
+                    (mentor["password"], mentor["server"], folder_path, mentor["mentor_id"], now, mentor["login"]),
                 )
         else:
             with db_session() as db:
                 used = {
                     row[0] for row in db.execute(
-                        "SELECT folder_path FROM accounts WHERE folder_path IS NOT NULL AND folder_path != ''"
+                        "SELECT folder_path FROM accounts WHERE is_active=1 AND folder_path IS NOT NULL AND folder_path != ''"
                     )
                 }
                 try:
@@ -1113,6 +1143,23 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         "WHERE login=? AND status='queued' AND mentor_id!=''",
                         (message, now, login),
                     )
+                db.execute(
+                    "UPDATE orders SET status='failed',result_message=?,updated_at=? "
+                    "WHERE login=? AND status='queued' AND created_at<?",
+                    (
+                        f"Order expired: it waited more than {ORDER_TTL_SECONDS:.0f}s for the terminal, "
+                        "so it was not executed as a stale trade.",
+                        now, login, now - ORDER_TTL_SECONDS,
+                    ),
+                )
+                db.execute(
+                    "UPDATE orders SET status='failed',result_message=?,updated_at=? "
+                    "WHERE login=? AND status='claimed' AND updated_at<?",
+                    (
+                        "Terminal stopped before reporting a result; not retried to avoid a duplicate trade.",
+                        now, login, now - CLAIM_TIMEOUT_SECONDS,
+                    ),
+                )
                 row = db.execute(
                     "SELECT * FROM orders WHERE status='queued' AND login=? ORDER BY created_at LIMIT 1", (login,)
                 ).fetchone()
@@ -1140,6 +1187,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 if not account["is_active"]:
                     return self._send(403, {"error": "MT5 account is deactivated."})
                 db.execute("BEGIN IMMEDIATE")
+                # A close claimed by an EA that then died must go back in the
+                # queue: re-closing an already-closed ticket fails harmlessly,
+                # but a close that is never retried leaves the position open.
+                db.execute(
+                    "UPDATE closes SET status='queued',updated_at=? "
+                    "WHERE login=? AND status='claimed' AND updated_at<?",
+                    (now, login, now - CLAIM_TIMEOUT_SECONDS),
+                )
                 row = db.execute(
                     "SELECT * FROM closes WHERE status='queued' AND login=? ORDER BY created_at LIMIT 1", (login,)
                 ).fetchone()
@@ -1331,29 +1386,48 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 credentials_changed = (
                     existing["password"] != account["password"] or existing["server"] != account["server"]
                 )
-                must_restart = credentials_changed or not existing["is_active"]
-                if must_restart:
+                folder_path = existing["folder_path"]
+                with db_session() as db:
+                    slot_recycled = not existing["is_active"] and db.execute(
+                        "SELECT 1 FROM accounts WHERE folder_path=? AND is_active=1 AND login<>?",
+                        (folder_path, account["login"]),
+                    ).fetchone() is not None
+                if slot_recycled:
+                    # The old slot was handed to another active account while this
+                    # one was disconnected: claim a free slot instead of sharing a
+                    # terminal, and leave the other account's terminal running.
+                    with db_session() as db:
+                        used = {
+                            row[0] for row in db.execute(
+                                "SELECT folder_path FROM accounts WHERE is_active=1 "
+                                "AND folder_path IS NOT NULL AND folder_path != ''"
+                            )
+                        }
+                    try:
+                        folder_path = str(tm.assign_slot(used))
+                    except RuntimeError as error:
+                        return self._send(503, {"error": str(error)})
+                elif credentials_changed or not existing["is_active"]:
                     try:
                         tm.stop_account_terminal(existing["folder_path"])
                     except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
                         return self._send(503, {"error": f"Could not stop the previous MT5 terminal before updating credentials: {error}"})
-                folder_path = existing["folder_path"]
                 # role keeps the existing value unless the request sets it explicitly,
                 # so re-provisioning a mentor's login as a plain account never demotes it.
                 role_value = account["role"] if role_provided else ""
                 with db_session() as db:
                     db.execute(
-                        "UPDATE accounts SET password=?,server=?,mentor_id=CASE WHEN ?='' THEN mentor_id ELSE ? END,"
+                        "UPDATE accounts SET password=?,server=?,folder_path=?,mentor_id=CASE WHEN ?='' THEN mentor_id ELSE ? END,"
                         "role=CASE WHEN ?='' THEN role ELSE ? END,volume_multiplier=?,"
                         "is_active=1,updated_at=? WHERE login=?",
-                        (account["password"], account["server"], account["mentor_id"], account["mentor_id"],
+                        (account["password"], account["server"], folder_path, account["mentor_id"], account["mentor_id"],
                          role_value, role_value, account["volume_multiplier"], now, account["login"]),
                     )
             else:
                 with db_session() as db:
                     used = {
                         row[0] for row in db.execute(
-                            "SELECT folder_path FROM accounts WHERE folder_path IS NOT NULL AND folder_path != ''"
+                            "SELECT folder_path FROM accounts WHERE is_active=1 AND folder_path IS NOT NULL AND folder_path != ''"
                         )
                     }
                     try:
@@ -1804,6 +1878,14 @@ def _single_launch_loop(initial_login: str = "") -> None:
         _launch_single_login(entered)
 
 
+class BridgeServer(ThreadingHTTPServer):
+    # Dozens of EAs poll concurrently; the default listen backlog (5) refuses
+    # connections under bursts, which Caddy surfaces as 502s while the bridge
+    # is actually alive.
+    request_queue_size = 128
+    daemon_threads = True
+
+
 def main() -> None:
     logging.basicConfig(
         level=os.environ.get("SKUD_LOG_LEVEL", "INFO").upper(),
@@ -1815,7 +1897,7 @@ def main() -> None:
         pass
     host = os.environ.get("SKUD_HOST", "127.0.0.1")
     port = int(os.environ.get("SKUD_PORT", "8765"))
-    server = ThreadingHTTPServer((host, port), BridgeHandler)
+    server = BridgeServer((host, port), BridgeHandler)
     LOG.info("SkuD bridge listening at http://%s:%d", host, port)
     batch_size = int(os.environ.get("SKUD_BOOT_BATCH_SIZE", "0") or "0")
     single_mode = os.environ.get("SKUD_BOOT_SINGLE", "0") == "1"

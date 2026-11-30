@@ -62,7 +62,7 @@ export function AccessApprovals() {
         <p className="text-xs font-extrabold uppercase tracking-[0.22em] text-primary">Mentor tools</p>
         <h1 className="mt-3 text-3xl font-extrabold">Subscription approvals</h1>
         <p className="mt-3 max-w-2xl text-sm leading-relaxed text-muted-foreground">
-          Approve a paid account for a selected number of 30-day months. Renewals begin after any current active subscription ends.
+          Approve a paid account for a selected number of 30-day months from today. Approving again replaces the current expiry instead of extending it.
         </p>
 
         <div className="mt-7 grid gap-4 rounded-xl border border-border bg-card p-5 sm:grid-cols-2">

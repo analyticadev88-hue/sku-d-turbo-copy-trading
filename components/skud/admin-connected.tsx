@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { RefreshCw } from 'lucide-react'
+import { RefreshCw, UserX } from 'lucide-react'
 import { getBrowserSupabase } from '@/lib/supabase'
 
 type ConnectedAccount = {
@@ -53,6 +53,8 @@ export function AdminConnected() {
   const [loadError, setLoadError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [lastLoadedAt, setLastLoadedAt] = useState<number | null>(null)
+  const [sweepBusy, setSweepBusy] = useState(false)
+  const [sweepMessage, setSweepMessage] = useState<{ text: string; error: boolean } | null>(null)
   const inFlight = useRef(false)
 
   const load = useCallback(async (quiet = false) => {
@@ -88,6 +90,46 @@ export function AdminConnected() {
     return () => clearInterval(interval)
   }, [load])
 
+  async function sweepExpired() {
+    setSweepBusy(true)
+    setSweepMessage(null)
+    try {
+      const { data: sessionData } = await getBrowserSupabase().auth.getSession()
+      const accessToken = sessionData.session?.access_token
+      if (!accessToken) throw new Error('Sign in to continue.')
+      const response = await fetch('/api/admin/clients/sweep-expired', {
+        method: 'POST',
+        headers: { 'x-supabase-access-token': accessToken },
+        cache: 'no-store',
+      })
+      const result = await response.json() as {
+        checked?: number
+        activeOnBridge?: number
+        deactivated?: { login: string; email: string }[]
+        failed?: { login: string; email: string; error: string }[]
+        error?: string
+      }
+      if (!response.ok) throw new Error(result.error ?? 'Could not check expired subscriptions.')
+      const dropped = result.deactivated ?? []
+      const failed = result.failed ?? []
+      const parts: string[] = []
+      if (dropped.length > 0) {
+        parts.push(`Dropped ${dropped.length} expired terminal${dropped.length === 1 ? '' : 's'}: ${dropped.map((item) => item.login).join(', ')}.`)
+      } else {
+        parts.push(`Checked ${result.checked ?? 0} linked account${(result.checked ?? 0) === 1 ? '' : 's'} — no expired terminals to drop.`)
+      }
+      if (failed.length > 0) {
+        parts.push(`Could not drop ${failed.length}: ${failed.map((item) => `${item.login} (${item.error})`).join('; ')}`)
+      }
+      setSweepMessage({ text: parts.join(' '), error: failed.length > 0 })
+      await load(true)
+    } catch (error) {
+      setSweepMessage({ text: error instanceof Error ? error.message : 'Could not check expired subscriptions.', error: true })
+    } finally {
+      setSweepBusy(false)
+    }
+  }
+
   const activeCount = accounts?.filter((account) => account.is_active).length ?? 0
   const runningCount = accounts?.filter((account) =>
     account.is_active && account.terminal_running,
@@ -111,17 +153,35 @@ export function AdminConnected() {
             Monitor client MT5 logins, latest confirmed balances, and connection problems.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => void load()}
-          disabled={loading}
-          aria-label="Refresh connected accounts"
-          className="inline-flex min-h-10 shrink-0 items-center gap-2 rounded-md border border-white/15 px-3 text-xs font-extrabold text-white transition-colors hover:border-primary/50 hover:text-primary disabled:cursor-wait disabled:opacity-50"
-        >
-          <RefreshCw className={`size-4 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
-          Refresh
-        </button>
+        <div className="flex shrink-0 flex-col items-end gap-2 sm:flex-row">
+          <button
+            type="button"
+            onClick={() => void sweepExpired()}
+            disabled={sweepBusy}
+            aria-label="Check expired subscriptions and drop their terminals"
+            className="inline-flex min-h-10 items-center gap-2 rounded-md border border-primary/50 px-3 text-xs font-extrabold text-primary transition-colors hover:bg-primary/10 disabled:cursor-wait disabled:opacity-50"
+          >
+            <UserX className="size-4" aria-hidden="true" />
+            {sweepBusy ? 'Checking…' : 'Check expiries'}
+          </button>
+          <button
+            type="button"
+            onClick={() => void load()}
+            disabled={loading}
+            aria-label="Refresh connected accounts"
+            className="inline-flex min-h-10 items-center gap-2 rounded-md border border-white/15 px-3 text-xs font-extrabold text-white transition-colors hover:border-primary/50 hover:text-primary disabled:cursor-wait disabled:opacity-50"
+          >
+            <RefreshCw className={`size-4 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
+            Refresh
+          </button>
+        </div>
       </div>
+
+      {sweepMessage && (
+        <p role="status" className={`mt-3 text-xs leading-relaxed ${sweepMessage.error ? 'text-primary' : 'text-[#4bb543]'}`}>
+          {sweepMessage.text}
+        </p>
+      )}
 
       {accounts && (
         <>

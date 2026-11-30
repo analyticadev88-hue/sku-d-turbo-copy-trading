@@ -33,14 +33,12 @@ export async function POST(request: Request) {
       if (claimed.count !== 1) throw new Error('User not found or rejected.')
 
       const now = new Date()
-      const activeSubscription = await transaction.subscription.findFirst({
-        where: { userId, status: 'ACTIVE', expiresAt: { gt: now } },
-        orderBy: { expiresAt: 'desc' },
-      })
-      const startsAt = activeSubscription?.expiresAt ?? now
-      const expiresAt = new Date(startsAt.getTime() + durationMonths * 30 * 24 * 60 * 60 * 1000)
+      const startsAt = now
+      const expiresAt = new Date(now.getTime() + durationMonths * 30 * 24 * 60 * 60 * 1000)
+      // Replace, don't stack: the new approval alone decides the expiry, so any
+      // current subscription is closed out instead of extended.
       await transaction.subscription.updateMany({
-        where: { userId, status: 'ACTIVE', expiresAt: { lte: startsAt } },
+        where: { userId, status: 'ACTIVE' },
         data: { status: 'EXPIRED' },
       })
       await transaction.subscription.create({

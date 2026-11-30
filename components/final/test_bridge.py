@@ -3,6 +3,7 @@ import os
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -203,6 +204,105 @@ class BridgeTests(unittest.TestCase):
         # The other account's EA must not claim this command.
         self.assertEqual(self.request("/v1/commands/next?login=654321", token="test-ea-token")[0], 204)
         self.assertEqual(self.request("/v1/commands/next?login=123456", token="test-ea-token")[0], 200)
+
+    def test_stale_queued_order_expires_instead_of_executing(self):
+        self.provision()
+        _, created_body = self.request("/v1/orders", "POST", BRIDGE_KEY,
+                                       {"login": "123456", "orders": [{
+                                           "symbol": "EURUSD", "order_type": "MARKET_BUY", "volume": 0.1,
+                                       }]},
+                                       {"Idempotency-Key": "stale-order-01"})
+        order_id = json.loads(created_body)["orders"][0]["id"]
+        with bridge.db_session() as db:
+            db.execute("UPDATE orders SET created_at=? WHERE id=?",
+                       (time.time() - bridge.ORDER_TTL_SECONDS - 5, order_id))
+        self.assertEqual(self.request("/v1/commands/next?login=123456", token="test-ea-token")[0], 204)
+        status, body = self.request(f"/v1/orders/{order_id}", token=BRIDGE_KEY)
+        self.assertEqual(status, 200)
+        result = json.loads(body)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("expired", result["result_message"].lower())
+
+    def test_orphaned_claimed_order_is_failed_not_reexecuted(self):
+        self.provision()
+        _, created_body = self.request("/v1/orders", "POST", BRIDGE_KEY,
+                                       {"login": "123456", "orders": [{
+                                           "symbol": "EURUSD", "order_type": "MARKET_BUY", "volume": 0.1,
+                                       }]},
+                                       {"Idempotency-Key": "orphan-claim-01"})
+        order_id = json.loads(created_body)["orders"][0]["id"]
+        # The EA claims the order, then its terminal dies before reporting.
+        self.assertEqual(self.request("/v1/commands/next?login=123456", token="test-ea-token")[0], 200)
+        with bridge.db_session() as db:
+            db.execute("UPDATE orders SET updated_at=? WHERE id=?",
+                       (time.time() - bridge.CLAIM_TIMEOUT_SECONDS - 5, order_id))
+        self.assertEqual(self.request("/v1/commands/next?login=123456", token="test-ea-token")[0], 204)
+        status, body = self.request(f"/v1/orders/{order_id}", token=BRIDGE_KEY)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["status"], "failed")
+
+    def test_orphaned_claimed_close_is_requeued(self):
+        self.provision()
+        with bridge.db_session() as db:
+            db.execute(
+                "INSERT INTO closes(id,login,ticket,status,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                ("close-orphan-01", "123456", "98765", "claimed",
+                 time.time() - bridge.CLAIM_TIMEOUT_SECONDS - 5,
+                 time.time() - bridge.CLAIM_TIMEOUT_SECONDS - 5),
+            )
+        status, command = self.request("/v1/closes/next?login=123456", token="test-ea-token")
+        self.assertEqual(status, 200)
+        self.assertTrue(command.decode().startswith("close-orphan-01|98765|"))
+
+    def _folder_of(self, login):
+        with bridge.db_session() as db:
+            row = db.execute(
+                "SELECT folder_path,is_active FROM accounts WHERE login=?", (login,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def _reuse_aware_assign(self, slots):
+        def assign(used_folders):
+            used = {bridge.tm.normalize_folder(u) for u in used_folders}
+            for slot in slots:
+                if bridge.tm.normalize_folder(str(slot)) not in used:
+                    return slot
+            slot = Path(self.temp_dir.name) / f"ReuseSlot{len(slots):03d}"
+            slot.mkdir(parents=True, exist_ok=True)
+            (slot / "terminal64.exe").write_text("fake")
+            slots.append(slot)
+            return slot
+        return assign
+
+    def test_deactivated_accounts_slot_is_reused_by_new_login(self):
+        slots = []
+        with patch.object(bridge.tm, "assign_slot", self._reuse_aware_assign(slots)), \
+             patch.object(bridge.tm, "stop_account_terminal", lambda folder, timeout_sec=15: None), \
+             patch.object(bridge.tm, "clear_account_charts", lambda folder: None):
+            self.provision(login="111111")
+            first = self._folder_of("111111")["folder_path"]
+            self.assertEqual(self.request("/v1/accounts/111111/deactivate", "POST", BRIDGE_KEY)[0], 200)
+            self.provision(login="222222")
+            second = self._folder_of("222222")["folder_path"]
+        self.assertEqual(first, second)
+
+    def test_reenrolling_login_never_shares_a_recycled_slot(self):
+        slots = []
+        with patch.object(bridge.tm, "assign_slot", self._reuse_aware_assign(slots)), \
+             patch.object(bridge.tm, "stop_account_terminal") as stop, \
+             patch.object(bridge.tm, "clear_account_charts", lambda folder: None):
+            self.provision(login="111111")
+            first = self._folder_of("111111")["folder_path"]
+            self.assertEqual(self.request("/v1/accounts/111111/deactivate", "POST", BRIDGE_KEY)[0], 200)
+            self.provision(login="222222")
+            self.assertEqual(self._folder_of("222222")["folder_path"], first)
+            # 111111 reconnects while its old slot belongs to active 222222.
+            self.provision(login="111111")
+            reenrolled = self._folder_of("111111")
+        self.assertNotEqual(reenrolled["folder_path"], first)
+        self.assertEqual(reenrolled["is_active"], 1)
+        # Only the deactivate may stop that terminal, never the re-enroll.
+        self.assertEqual(stop.call_count, 1)
 
     def test_unknown_or_inactive_login_is_rejected(self):
         self.assertEqual(self.request("/v1/commands/next?login=999999", token="test-ea-token")[0], 403)
