@@ -185,6 +185,12 @@ def _initialize_db(path: Path) -> sqlite3.Connection:
         )"""
     )
     connection.execute(
+        """CREATE TABLE IF NOT EXISTS delivery_logs (
+            event_key TEXT PRIMARY KEY,
+            summarized_at REAL NOT NULL
+        )"""
+    )
+    connection.execute(
         """CREATE TABLE IF NOT EXISTS accounts (
             login TEXT PRIMARY KEY,
             password TEXT NOT NULL,
@@ -1355,7 +1361,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 skipped_unsupported_mode = 0
                 if event["event_type"] == "open":
                     followers = db.execute(
-                        "SELECT a.login,a.volume_multiplier,ts.margin_mode FROM accounts a "
+                        "SELECT a.login,a.volume_multiplier,ts.margin_mode,ts.last_seen FROM accounts a "
                         "LEFT JOIN terminal_status ts ON ts.login=a.login "
                         "WHERE a.mentor_id=? AND a.is_active=1 AND a.login!=?",
                         (event["mentor_id"], event["login"]),
@@ -1376,6 +1382,18 @@ class BridgeHandler(BaseHTTPRequestHandler):
                              event["mentor_id"], mentor["mentor_name"], event["event_id"], event["position_id"], now, now),
                         )
                         queued += 1
+                    connected = sum(
+                        1 for follower in followers
+                        if follower["last_seen"] is not None
+                        and now - follower["last_seen"] < HEARTBEAT_STALE_SEC
+                        and follower["margin_mode"] not in {"netting", "exchange"}
+                    )
+                    LOG.info(
+                        "Mentor %s opened %s %s %.2f (position %s): queued for %d followers, "
+                        "%d currently connected.",
+                        mentor["mentor_name"], event["side"], event["symbol"], event["volume"],
+                        event["position_id"], queued, connected,
+                    )
                 else:
                     copied = db.execute(
                         "SELECT follower_login,follower_ticket FROM copied_positions "
@@ -1948,6 +1966,53 @@ class BridgeServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
+def summarize_deliveries(backfill: bool = False) -> None:
+    """Log one delivery receipt per mentor trade once every copy has reached a
+    final state: how many clients took the trade and why the rest did not.
+    backfill=True marks pre-existing history without logging it."""
+    with db_session() as db:
+        rows = db.execute(
+            "SELECT mentor_id,source_position_id,symbol,order_type,volume,"
+            "COUNT(*) AS total,"
+            "SUM(CASE WHEN status='placed' THEN 1 ELSE 0 END) AS placed,"
+            "SUM(CASE WHEN status='rejected' THEN 1 ELSE 0 END) AS rejected,"
+            "SUM(CASE WHEN status='failed' AND COALESCE(result_message,'') LIKE 'Risk limit%' THEN 1 ELSE 0 END) AS risk_capped,"
+            "SUM(CASE WHEN status='failed' AND COALESCE(result_message,'') LIKE 'Order expired%' THEN 1 ELSE 0 END) AS expired,"
+            "SUM(CASE WHEN status='failed' AND COALESCE(result_message,'') LIKE '%hedging%' THEN 1 ELSE 0 END) AS netting_blocked,"
+            "SUM(CASE WHEN status='failed' AND COALESCE(result_message,'') NOT LIKE 'Risk limit%' "
+            "AND COALESCE(result_message,'') NOT LIKE 'Order expired%' "
+            "AND COALESCE(result_message,'') NOT LIKE '%hedging%' THEN 1 ELSE 0 END) AS other_failed,"
+            "SUM(CASE WHEN status IN ('queued','claimed') THEN 1 ELSE 0 END) AS pending "
+            "FROM orders WHERE mentor_id!='' AND source_position_id!='' "
+            "GROUP BY mentor_id,source_position_id"
+        ).fetchall()
+        for row in rows:
+            if row["pending"]:
+                continue
+            key = f"{row['mentor_id']}:{row['source_position_id']}"
+            if db.execute("SELECT 1 FROM delivery_logs WHERE event_key=?", (key,)).fetchone():
+                continue
+            db.execute("INSERT INTO delivery_logs(event_key,summarized_at) VALUES(?,?)", (key, time.time()))
+            if not backfill:
+                LOG.info(
+                    "Delivery %s %s %.2f (mentor position %s): %d/%d placed — "
+                    "%d risk-capped, %d expired offline, %d netting-blocked, "
+                    "%d rejected by broker, %d other failed.",
+                    row["symbol"], row["order_type"], row["volume"], row["source_position_id"],
+                    row["placed"], row["total"], row["risk_capped"], row["expired"],
+                    row["netting_blocked"], row["rejected"], row["other_failed"],
+                )
+
+
+def _delivery_summary_loop() -> None:
+    while True:
+        time.sleep(60)
+        try:
+            summarize_deliveries()
+        except Exception as error:  # never let the summary thread die
+            LOG.error("Delivery summary failed: %s", error)
+
+
 def _log_daily_summary() -> None:
     """Once a day, write a one-line health summary to the log so issues can be
     reviewed in the daily file without watching the console."""
@@ -1996,6 +2061,8 @@ def main() -> None:
     logging.getLogger().addHandler(file_handler)
     LOG.info("Logging to %s (rotates daily at midnight, keeps 30 days).", log_dir / "bridge.log")
     threading.Thread(target=_log_daily_summary, daemon=True).start()
+    summarize_deliveries(backfill=True)
+    threading.Thread(target=_delivery_summary_loop, daemon=True).start()
     host = os.environ.get("SKUD_HOST", "127.0.0.1")
     port = int(os.environ.get("SKUD_PORT", "8765"))
     server = BridgeServer((host, port), BridgeHandler)

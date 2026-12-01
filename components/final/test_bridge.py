@@ -83,6 +83,7 @@ class BridgeTests(unittest.TestCase):
             db.execute("DELETE FROM prices")
             db.execute("DELETE FROM positions")
             db.execute("DELETE FROM closes")
+            db.execute("DELETE FROM delivery_logs")
             db.execute("DELETE FROM copied_positions")
             db.execute("DELETE FROM trade_events")
             db.execute("DELETE FROM mentors")
@@ -1235,6 +1236,35 @@ class BridgeTests(unittest.TestCase):
         with bridge.db_session() as db:
             row = db.execute("SELECT volume FROM orders WHERE status='queued'").fetchone()
         self.assertAlmostEqual(row["volume"], 0.1)
+
+    def test_delivery_summary_logged_once_all_copies_final(self):
+        self.register_mentor()
+        self.provision(login="111111", mentor_id="mentor-skud-01")
+        self.provision(login="222222", mentor_id="mentor-skud-01")
+        self.assertEqual(self.mentor_event()[0], 202)
+        # Copies still queued: no receipt yet.
+        bridge.summarize_deliveries()
+        with bridge.db_session() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) AS c FROM delivery_logs").fetchone()["c"], 0)
+        # One client takes the trade, the other is rejected by the broker.
+        for login, result in (("111111", "placed"), ("222222", "rejected")):
+            status, command = self.request(f"/v1/commands/next?login={login}", token="test-ea-token")
+            self.assertEqual(status, 200)
+            order_id = command.decode().split("|")[0]
+            self.assertEqual(self.request(f"/v1/commands/{order_id}/result", "POST", "test-ea-token",
+                                          {"status": result,
+                                           "ticket": "777" if result == "placed" else "",
+                                           "message": ""})[0], 200)
+        with self.assertLogs("skud.bridge", level="INFO") as captured:
+            bridge.summarize_deliveries()
+        receipts = [line for line in captured.output if "Delivery" in line]
+        self.assertEqual(len(receipts), 1)
+        self.assertIn("1/2 placed", receipts[0])
+        self.assertIn("1 rejected by broker", receipts[0])
+        # The receipt is logged once only.
+        bridge.summarize_deliveries()
+        with bridge.db_session() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) AS c FROM delivery_logs").fetchone()["c"], 1)
 
     def test_scaled_volume_snaps_up_to_coarse_symbol_minimum(self):
         self.register_mentor()
