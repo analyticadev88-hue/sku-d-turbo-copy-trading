@@ -5,12 +5,14 @@ import { getBrowserSupabase } from '@/lib/supabase'
 import { loadClientSessionId } from './client-session'
 import { loadStoredAccount } from './mt5-session'
 
-const SIZE_STEPS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
+const SIZE_STEPS = [0.25, 0.5, 1, 1.5, 2]
+const SIZE_NAMES = ['Very small', 'Small', 'Standard', 'Large', 'Very large']
 const TRADE_LIMITS = [1, 2, 3, 5, 0]
 
-function sizeLabel(multiplier: number) {
-  if (multiplier === 1) return '100% — standard robot size'
-  return `${Math.round(multiplier * 100)}% of the standard trade size`
+function sizeExample(multiplier: number) {
+  const scaled = 10 * multiplier
+  const amount = Number.isInteger(scaled) ? `$${scaled}` : `$${scaled.toFixed(2)}`
+  return `If a standard trade wins or loses $10, yours wins or loses ${amount}.`
 }
 
 export function RiskSettings() {
@@ -98,10 +100,9 @@ export function RiskSettings() {
       <h2 id="risk-settings" className="text-[10px] font-extrabold uppercase tracking-[0.18em] text-muted-foreground">Risk settings</h2>
       <div className="flex flex-col gap-5 border-y border-border py-4">
         <div>
-          <div className="flex items-baseline justify-between gap-3">
-            <p className="text-sm font-extrabold">Trade size</p>
-            <p className="text-xs font-semibold text-muted-foreground">{sizeLabel(multiplier)}</p>
-          </div>
+          <p className="text-sm font-extrabold">Trade size</p>
+          <p className="mt-1 text-xs text-muted-foreground">How much each trade wins or loses for you.</p>
+          <p className="mt-3 text-lg font-extrabold text-[#e52f49]">{SIZE_NAMES[sizeIndex]}</p>
           <input
             type="range"
             min={0}
@@ -111,17 +112,20 @@ export function RiskSettings() {
             disabled={state !== 'ready' || saving}
             onChange={(event) => setSizeIndex(Number(event.target.value))}
             aria-label="Trade size"
-            className="mt-3 w-full accent-[#e52f49] disabled:opacity-50"
+            className="mt-2 w-full accent-[#e52f49] disabled:opacity-50"
           />
           <div className="mt-1 flex justify-between text-[9px] font-bold uppercase tracking-[0.08em] text-muted-foreground">
-            <span>25%</span>
-            <span>100%</span>
-            <span>200%</span>
+            <span>Smaller wins &amp; losses</span>
+            <span>Bigger wins &amp; losses</span>
           </div>
+          <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{sizeExample(multiplier)}</p>
+          {multiplier !== 1 && (
+            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">Most clients stay on Standard.</p>
+          )}
         </div>
         <div>
           <p className="text-sm font-extrabold">Max open trades</p>
-          <p className="mt-1 text-xs text-muted-foreground">New copies pause when you reach this many open trades.</p>
+          <p className="mt-1 text-xs text-muted-foreground">The most trades the robot can have open for you at the same time. At your limit, it waits for one to close before opening another.</p>
           <div className="mt-3 flex flex-wrap gap-2">
             {TRADE_LIMITS.map((limit) => (
               <button
