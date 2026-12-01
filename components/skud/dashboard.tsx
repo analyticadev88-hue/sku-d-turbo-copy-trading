@@ -7,7 +7,6 @@ import {
   House,
   LifeBuoy,
   LogOut,
-  RefreshCw,
   UserRound,
 } from 'lucide-react'
 import { getBrowserSupabase } from '@/lib/supabase'
@@ -61,9 +60,7 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
   const [accountDialogOpen, setAccountDialogOpen] = useState(false)
   const [accountSheetOpen, setAccountSheetOpen] = useState(false)
   const [userEmail, setUserEmail] = useState<string | null>(null)
-  const [statusRefreshing, setStatusRefreshing] = useState(false)
   const statusRequestInFlight = useRef(false)
-  const manualStatusRefresh = useRef<(() => void) | null>(null)
 
   useEffect(() => {
     if (preview) return
@@ -100,7 +97,6 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
     async function refreshStatus() {
       if (statusRequestInFlight.current) return
       statusRequestInFlight.current = true
-      setStatusRefreshing(true)
       try {
         const { data: sessionData } = await getBrowserSupabase().auth.getSession()
         const accessToken = sessionData.session?.access_token
@@ -124,11 +120,8 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
         if (active) setLiveStatus({ message: 'Server offline at the moment. Please try again shortly.' })
       } finally {
         statusRequestInFlight.current = false
-        if (active) setStatusRefreshing(false)
       }
     }
-
-    manualStatusRefresh.current = () => { void refreshStatus() }
 
     if (!hasConfirmedBalance) {
       void refreshStatus()
@@ -140,7 +133,6 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
     return () => {
       active = false
       if (interval) clearInterval(interval)
-      manualStatusRefresh.current = null
     }
   }, [liveAccount, hasConfirmedBalance])
 
@@ -204,8 +196,6 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
           onConnect={openAccountDialog}
           onSignOut={signOut}
           onAccountDetails={() => setAccountSheetOpen(true)}
-          onRefreshStatus={() => manualStatusRefresh.current?.()}
-          statusRefreshing={statusRefreshing}
         />
       ) : (
         <ProfileView
@@ -264,11 +254,11 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
               </div>
               <span className="rounded-sm border border-primary/30 bg-primary/10 px-2 py-1 text-[9px] font-extrabold uppercase tracking-[0.1em] text-primary">{preview ? 'Sample' : liveStatus?.terminal_connected ? 'Connected' : 'Setting up'}</span>
             </div>
-            <p className="mt-5 font-mono text-3xl font-extrabold tabular-nums">{preview ? '$10,000.00' : liveStatus?.terminal_connected && typeof liveStatus.balance === 'number' ? liveStatus.balance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : 'Setting up'} <span className="text-xs font-bold text-white/45">{preview ? 'USD' : liveStatus?.currency ?? ''}</span></p>
+            <p className={`mt-5 text-3xl font-extrabold ${preview || liveStatus?.terminal_connected ? 'text-[#4bb543]' : ''}`}>{preview || liveStatus?.terminal_connected ? 'Connected' : 'Setting up'}</p>
             <dl className="mt-4 divide-y divide-white/10 border-y border-white/10 text-xs">
               <div className="flex justify-between gap-4 py-3"><dt className="text-white/50">Login</dt><dd className="font-mono font-semibold">{preview ? '345643' : liveAccount?.login ?? 'Not connected'}</dd></div>
               <div className="flex justify-between gap-4 py-3"><dt className="text-white/50">Server</dt><dd className="font-semibold">{preview ? 'Deriv-Demo' : liveAccount?.server ?? '—'}</dd></div>
-              <div className="flex justify-between gap-4 py-3"><dt className="text-white/50">Connection</dt><dd className="max-w-[65%] text-right font-semibold text-primary">{preview ? 'Preview only' : liveStatus?.terminal_connected ? 'Connected' : liveStatus?.message ?? 'Confirming on the host server…'}</dd></div>
+              <div className="flex justify-between gap-4 py-3"><dt className="text-white/50">Connection</dt><dd className="max-w-[65%] text-right font-semibold text-primary">{preview ? 'Preview only' : liveStatus?.terminal_connected ? 'Connected' : 'Confirming on the host server…'}</dd></div>
             </dl>
           </div>
           <button
@@ -308,8 +298,6 @@ function HomeView({
   onConnect,
   onSignOut,
   onAccountDetails,
-  onRefreshStatus,
-  statusRefreshing,
 }: {
   preview: boolean
   accountConnected: boolean
@@ -321,8 +309,6 @@ function HomeView({
   onConnect: () => void
   onSignOut: () => void
   onAccountDetails: () => void
-  onRefreshStatus: () => void
-  statusRefreshing: boolean
 }) {
   return (
     <div className="mx-auto flex w-full max-w-5xl flex-1 flex-col bg-[#0b0b0d]">
@@ -362,29 +348,12 @@ function HomeView({
           {accountConnected && (
             <div className="mb-4 flex items-end justify-between gap-3 border-b border-white/10 pb-4">
               <div>
-                <p className="text-[8px] font-extrabold uppercase tracking-[0.15em] text-white/40">Account balance</p>
-                <p className="mt-1 font-mono text-2xl font-extrabold tabular-nums text-white">
-                  {preview
-                    ? '$10,000'
-                    : liveStatus?.terminal_connected && typeof liveStatus.balance === 'number'
-                      ? liveStatus.balance.toLocaleString(undefined, { maximumFractionDigits: 2 })
-                      : 'Setting up'}
-                  <span className="ml-1 text-[10px] font-bold text-white/45">{preview ? 'USD' : liveStatus?.currency ?? ''}</span>
+                <p className="text-[8px] font-extrabold uppercase tracking-[0.15em] text-white/40">Status</p>
+                <p className={`mt-1 text-2xl font-extrabold ${preview || liveStatus?.terminal_connected ? 'text-[#4bb543]' : 'text-white'}`}>
+                  {preview || liveStatus?.terminal_connected ? 'Connected' : 'Setting up'}
                 </p>
               </div>
               {preview && <span className="pb-1 text-[8px] font-bold uppercase tracking-[0.1em] text-white/35">Sample</span>}
-              {!preview && (
-                <button
-                  type="button"
-                  onClick={onRefreshStatus}
-                  disabled={statusRefreshing}
-                  className="inline-flex min-h-9 items-center gap-1.5 rounded-sm border border-white/15 px-2.5 text-[9px] font-extrabold uppercase tracking-[0.08em] text-white/70 transition-colors hover:border-primary/50 hover:text-white disabled:cursor-wait disabled:opacity-50"
-                  aria-label="Refresh MT5 balance and connection status"
-                >
-                  <RefreshCw className={`size-3.5 ${statusRefreshing ? 'animate-spin' : ''}`} aria-hidden="true" />
-                  Refresh
-                </button>
-              )}
             </div>
           )}
           <div className="flex min-h-[58px] items-center justify-between gap-3">
@@ -395,7 +364,7 @@ function HomeView({
             {accountConnected ? <button type="button" onClick={onSignOut} className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-sm border border-white/15 px-3 text-[9px] font-extrabold uppercase tracking-[0.08em] text-white/75 transition-colors hover:border-primary/50 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"><LogOut className="size-3.5" aria-hidden="true" />Disconnect</button> : <button type="button" onClick={onConnect} className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-sm bg-primary px-3 text-[9px] font-extrabold uppercase tracking-[0.08em] text-white transition-colors hover:bg-primary/85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">Sign in <ArrowRight className="size-3.5" aria-hidden="true" /></button>}
           </div>
         </div>
-        {accountConnected && <p className="mt-3 px-1 text-[9px] leading-relaxed text-white/40">{preview ? 'Preview account details only. Not connected to a broker.' : liveStatus?.terminal_connected ? liveStatus.message ?? 'Your hosted account is online.' : liveStatus?.message ?? 'Your account is being confirmed on the host server. This usually takes a minute or two.'}</p>}
+        {accountConnected && <p className="mt-3 px-1 text-[9px] leading-relaxed text-white/40">{preview ? 'Preview account details only. Not connected to a broker.' : liveStatus?.terminal_connected ? 'MT5 connected' : 'Your account is being confirmed on the host server. This usually takes a minute or two.'}</p>}
       </section>
     </div>
   )

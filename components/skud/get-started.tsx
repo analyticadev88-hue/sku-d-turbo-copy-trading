@@ -62,8 +62,8 @@ export function GetStarted() {
           </button>
 
           <p className="mt-5 max-w-lg text-xs leading-relaxed text-white/45">
-            Your password is sent once to start your private MT5 terminal on the host server. Your balance
-            appears on the dashboard as soon as it comes online.
+            Your password is sent once to start your private MT5 terminal on the host server. Your dashboard
+            shows the connection status as soon as it comes online.
           </p>
         </div>
       </section>
