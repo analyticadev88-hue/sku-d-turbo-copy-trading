@@ -81,6 +81,8 @@ class BridgeTests(unittest.TestCase):
             db.execute("DELETE FROM batches")
             db.execute("DELETE FROM terminal_status")
             db.execute("DELETE FROM prices")
+            db.execute("DELETE FROM positions")
+            db.execute("DELETE FROM closes")
             db.execute("DELETE FROM copied_positions")
             db.execute("DELETE FROM trade_events")
             db.execute("DELETE FROM mentors")
@@ -303,6 +305,68 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(reenrolled["is_active"], 1)
         # Only the deactivate may stop that terminal, never the re-enroll.
         self.assertEqual(stop.call_count, 1)
+
+    def test_risk_endpoint_updates_settings(self):
+        self.provision(login="123456")
+        status, body = self.request("/v1/accounts/123456/risk", "POST", BRIDGE_KEY,
+                                    {"volume_multiplier": 0.5, "max_positions": 3})
+        self.assertEqual(status, 200, body)
+        result = json.loads(body)
+        self.assertEqual(result["volume_multiplier"], 0.5)
+        self.assertEqual(result["max_positions"], 3)
+        _, accounts_body = self.request("/v1/accounts", token=BRIDGE_KEY)
+        account = next(a for a in json.loads(accounts_body)["accounts"] if a["login"] == "123456")
+        self.assertEqual(account["volume_multiplier"], 0.5)
+        self.assertEqual(account["max_positions"], 3)
+
+    def test_risk_endpoint_validates_and_requires_auth(self):
+        self.provision(login="123456")
+        self.assertEqual(self.request("/v1/accounts/123456/risk", "POST", BRIDGE_KEY,
+                                      {"volume_multiplier": 0, "max_positions": 1})[0], 400)
+        self.assertEqual(self.request("/v1/accounts/123456/risk", "POST", BRIDGE_KEY,
+                                      {"volume_multiplier": 1, "max_positions": 99})[0], 400)
+        self.assertEqual(self.request("/v1/accounts/999999/risk", "POST", BRIDGE_KEY,
+                                      {"volume_multiplier": 1, "max_positions": 1})[0], 404)
+        self.assertEqual(self.request("/v1/accounts/123456/risk", "POST",
+                                      data={"volume_multiplier": 1, "max_positions": 1})[0], 401)
+
+    def test_max_positions_cap_skips_new_copies(self):
+        self.provision(login="123456")
+        self.request("/v1/accounts/123456/risk", "POST", BRIDGE_KEY,
+                     {"volume_multiplier": 1, "max_positions": 1})
+        with bridge.db_session() as db:
+            db.execute(
+                "INSERT INTO positions(login,ticket,symbol,pos_type,volume,updated_at) VALUES(?,?,?,?,?,?)",
+                ("123456", "555", "EURUSD", "buy", 0.1, time.time()),
+            )
+        _, created = self.request("/v1/orders", "POST", BRIDGE_KEY,
+                                  {"login": "123456", "orders": [{
+                                      "symbol": "EURUSD", "order_type": "MARKET_BUY", "volume": 0.1,
+                                  }]},
+                                  {"Idempotency-Key": "risk-cap-01"})
+        order_id = json.loads(created)["orders"][0]["id"]
+        self.assertEqual(self.request("/v1/commands/next?login=123456", token="test-ea-token")[0], 204)
+        status, body = self.request(f"/v1/orders/{order_id}", token=BRIDGE_KEY)
+        self.assertEqual(status, 200)
+        result = json.loads(body)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("Risk limit", result["result_message"])
+
+    def test_max_positions_below_cap_still_serves(self):
+        self.provision(login="123456")
+        self.request("/v1/accounts/123456/risk", "POST", BRIDGE_KEY,
+                     {"volume_multiplier": 1, "max_positions": 2})
+        with bridge.db_session() as db:
+            db.execute(
+                "INSERT INTO positions(login,ticket,symbol,pos_type,volume,updated_at) VALUES(?,?,?,?,?,?)",
+                ("123456", "555", "EURUSD", "buy", 0.1, time.time()),
+            )
+        self.request("/v1/orders", "POST", BRIDGE_KEY,
+                     {"login": "123456", "orders": [{
+                         "symbol": "EURUSD", "order_type": "MARKET_BUY", "volume": 0.1,
+                     }]},
+                     {"Idempotency-Key": "risk-under-01"})
+        self.assertEqual(self.request("/v1/commands/next?login=123456", token="test-ea-token")[0], 200)
 
     def test_unknown_or_inactive_login_is_rejected(self):
         self.assertEqual(self.request("/v1/commands/next?login=999999", token="test-ea-token")[0], 403)
@@ -1142,8 +1206,9 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(len(volumes), 3)
         # 0.1 * 2 within reported limits.
         self.assertAlmostEqual(volumes["111111"], 0.2)
-        # 0.1 * 0.35 = 0.035, rounded down to the 0.02 step grid.
-        self.assertAlmostEqual(volumes["222222"], 0.03)
+        # 0.1 * 0.35 = 0.035, floored to the 0.02 step grid: 0.03 is not a
+        # multiple of 0.02 and would be rejected as an invalid volume.
+        self.assertAlmostEqual(volumes["222222"], 0.02)
         # 0.1 * 100 = 10 clamped to the reported volume_max of 5.
         self.assertAlmostEqual(volumes["333333"], 5.0)
 
@@ -1155,7 +1220,36 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(json.loads(body)["queued"], 1)
         with bridge.db_session() as db:
             row = db.execute("SELECT volume FROM orders WHERE status='queued'").fetchone()
-        self.assertAlmostEqual(row["volume"], 0.05)
+        # No verified limits: the mentor's volume passes through unchanged so
+        # the order can never be rejected as an invalid lot size.
+        self.assertAlmostEqual(row["volume"], 0.1)
+
+    def test_mentor_open_event_ignores_unverified_price_limits(self):
+        self.register_mentor()
+        self.provision(login="111111", mentor_id="mentor-skud-01", volume_multiplier=0.25)
+        # A tick without volume limits leaves the price row flagged unverified.
+        self.assertEqual(self.request("/v1/prices", "POST", "test-ea-token",
+                                      {"login": "111111", "ticks": [{"symbol": "EURUSD", "bid": 1.1, "ask": 1.2}]})[0],
+                         200)
+        self.assertEqual(self.mentor_event()[0], 202)
+        with bridge.db_session() as db:
+            row = db.execute("SELECT volume FROM orders WHERE status='queued'").fetchone()
+        self.assertAlmostEqual(row["volume"], 0.1)
+
+    def test_scaled_volume_snaps_up_to_coarse_symbol_minimum(self):
+        self.register_mentor()
+        self.provision(login="111111", mentor_id="mentor-skud-01", volume_multiplier=0.25)
+        self.assertEqual(self.request("/v1/prices", "POST", "test-ea-token",
+                                      {"login": "111111", "ticks": [{"symbol": "EURUSD", "bid": 1.1, "ask": 1.2,
+                                                                     "volume_min": 0.2, "volume_max": 50,
+                                                                     "volume_step": 0.2}]})[0],
+                         200)
+        self.assertEqual(self.mentor_event()[0], 202)
+        with bridge.db_session() as db:
+            row = db.execute("SELECT volume FROM orders WHERE status='queued'").fetchone()
+        # 0.1 * 0.25 = 0.025 is below the 0.2 minimum; the smallest valid
+        # volume is used instead of an invalid one.
+        self.assertAlmostEqual(row["volume"], 0.2)
 
     def test_mentors_list_and_detail_shapes(self):
         self.assertEqual(self.register_mentor()[0], 200)

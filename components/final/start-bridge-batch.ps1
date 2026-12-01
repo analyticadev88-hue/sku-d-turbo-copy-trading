@@ -6,6 +6,7 @@
 #   .\start-bridge-batch.ps1                     # batches of 10, oldest accounts first
 #   .\start-bridge-batch.ps1 -BatchSize 5        # smaller batches
 #   .\start-bridge-batch.ps1 -Reverse            # batches of 10, newest accounts first
+#   .\start-bridge-batch.ps1 -ReverseAll         # ALL missing terminals in one pass, newest first
 #   .\start-bridge-batch.ps1 -Single             # prompt for one MT5 login, launch only it
 #   .\start-bridge-batch.ps1 -Single -Login 123456
 #
@@ -17,14 +18,27 @@
 param(
   [int]$BatchSize = 10,
   [switch]$Reverse,
+  [switch]$ReverseAll,
   [switch]$Single,
   [string]$Login
 )
 
 $ErrorActionPreference = 'Stop'
 
-if ($Reverse -and $Single) {
-    throw 'Choose either -Reverse or -Single, not both.'
+if (($Reverse -or $ReverseAll) -and $Single) {
+    throw 'Choose either -Single or a batch mode, not both.'
+}
+if ($Reverse -and $ReverseAll) {
+    throw 'Choose either -Reverse (batches) or -ReverseAll (everything at once), not both.'
+}
+
+if ($ReverseAll) {
+    # Reconcile-on-boot launches every missing active terminal in one pass;
+    # SKUD_BOOT_ORDER makes that pass newest-first.
+    $env:SKUD_BOOT_ORDER = 'desc'
+    $env:SKUD_BOOT_BATCH_SIZE = '0'
+    & $PSScriptRoot\start-bridge.ps1 @args
+    return
 }
 
 if (-not $Single) {

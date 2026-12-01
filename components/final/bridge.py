@@ -14,6 +14,7 @@ import hmac
 import hashlib
 import json
 import logging
+import logging.handlers
 import math
 import os
 import re
@@ -48,7 +49,7 @@ CLOSE_STATUSES = {"closed", "failed"}
 # Queued orders older than this are expired instead of executed: a copy trade
 # filled much later is a stale trade at a price the mentor never saw. Sized to
 # cover boot bring-up stagger and terminal restarts across ~80 instances.
-ORDER_TTL_SECONDS = float(os.environ.get("SKUD_ORDER_TTL_SECONDS", "300"))
+ORDER_TTL_SECONDS = float(os.environ.get("SKUD_ORDER_TTL_SECONDS", "600"))
 # Orders/closes claimed by an EA that then died are swept after this long.
 CLAIM_TIMEOUT_SECONDS = float(os.environ.get("SKUD_CLAIM_TIMEOUT_SECONDS", "300"))
 _DB_INIT_LOCK = threading.Lock()
@@ -199,6 +200,8 @@ def _initialize_db(path: Path) -> sqlite3.Connection:
         connection.execute("ALTER TABLE accounts ADD COLUMN mentor_id TEXT NOT NULL DEFAULT ''")
     if "volume_multiplier" not in account_columns:
         connection.execute("ALTER TABLE accounts ADD COLUMN volume_multiplier REAL NOT NULL DEFAULT 1")
+    if "max_positions" not in account_columns:
+        connection.execute("ALTER TABLE accounts ADD COLUMN max_positions INTEGER NOT NULL DEFAULT 0")
     if "role" not in account_columns:
         connection.execute("ALTER TABLE accounts ADD COLUMN role TEXT NOT NULL DEFAULT 'student'")
     connection.execute(
@@ -549,23 +552,33 @@ def validate_mentor_event(payload: object) -> dict:
     return result
 
 
+def _snap_volume(scaled: float, volume_min: float, volume_max: float, volume_step: float) -> float:
+    """Snap to a volume MT5 will accept: a multiple of volume_step inside
+    [volume_min, volume_max]. Floors so a client never gets more than they
+    asked for; only the minimum can push a volume up."""
+    if volume_step > 0:
+        snapped = math.floor(scaled / volume_step + 1e-9) * volume_step
+        if snapped < volume_min:
+            snapped = math.ceil(volume_min / volume_step - 1e-9) * volume_step
+        scaled = snapped
+    return min(max(scaled, volume_min), volume_max)
+
+
 def scale_follower_volume(db: sqlite3.Connection, follower: sqlite3.Row, symbol: str, event_volume: float) -> float:
-    """Scale a mentor trade by the follower's volume_multiplier and clamp it to
-    the broker volume limits that follower's terminal last reported (falling back
-    to a sane [0.01, 100] window), rounding to the symbol's volume step."""
+    """Scale a mentor trade by the follower's volume_multiplier and snap it to
+    the broker volume limits that follower's terminal last reported. Until the
+    terminal has reported verified limits for this symbol, the mentor's own
+    volume is passed through unchanged — it was accepted by the same broker,
+    so it can never be rejected as an invalid lot size."""
     scaled = event_volume * follower["volume_multiplier"]
     limits = db.execute(
-        "SELECT volume_min,volume_max,volume_step FROM prices WHERE login=? AND symbol=?",
+        "SELECT volume_min,volume_max,volume_step,volume_limits_known FROM prices WHERE login=? AND symbol=?",
         (follower["login"], symbol),
     ).fetchone()
-    if limits:
-        volume_min, volume_max, volume_step = limits["volume_min"], limits["volume_max"], limits["volume_step"]
-        scaled = min(max(scaled, volume_min), volume_max)
-        if volume_step > 0:
-            scaled = volume_min + round((scaled - volume_min) / volume_step) * volume_step
-        scaled = min(max(scaled, volume_min), volume_max)
+    if limits and limits["volume_limits_known"]:
+        scaled = _snap_volume(scaled, limits["volume_min"], limits["volume_max"], limits["volume_step"])
     else:
-        scaled = min(max(scaled, 0.01), 100)
+        scaled = event_volume
     return round(scaled, 8)
 
 
@@ -993,6 +1006,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         "is_active": bool(row["is_active"]),
                         "mentor_id": row["mentor_id"],
                         "volume_multiplier": row["volume_multiplier"],
+                        "max_positions": row["max_positions"],
                         "role": row["role"],
                         "terminal_running": row["login"] in running,
                         "ea_connected": connected,
@@ -1124,7 +1138,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             now = time.time()
             with db_session() as db:
                 account = db.execute(
-                    "SELECT a.is_active,ts.margin_mode FROM accounts a "
+                    "SELECT a.is_active,a.max_positions,ts.margin_mode FROM accounts a "
                     "LEFT JOIN terminal_status ts ON ts.login=a.login WHERE a.login=?",
                     (login,),
                 ).fetchone()
@@ -1160,6 +1174,24 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         now, login, now - CLAIM_TIMEOUT_SECONDS,
                     ),
                 )
+                max_positions = int(account["max_positions"] or 0)
+                if max_positions > 0:
+                    open_positions = db.execute(
+                        "SELECT COUNT(*) AS c FROM positions WHERE login=?", (login,)
+                    ).fetchone()["c"]
+                    if open_positions >= max_positions:
+                        # The client set a cap on open trades: skip new copies
+                        # rather than executing them late once a slot frees up.
+                        db.execute(
+                            "UPDATE orders SET status='failed',result_message=?,updated_at=? "
+                            "WHERE login=? AND status='queued'",
+                            (
+                                f"Risk limit: this account allows at most {max_positions} open trades.",
+                                now, login,
+                            ),
+                        )
+                        db.commit()
+                        return self._send(204)
                 row = db.execute(
                     "SELECT * FROM orders WHERE status='queued' AND login=? ORDER BY created_at LIMIT 1", (login,)
                 ).fetchone()
@@ -1509,6 +1541,36 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     (time.time(), match.group(1)),
                 )
             return self._send(200, {"status": "deactivated", "login": match.group(1), "terminal_stopped": True})
+        match = re.fullmatch(r"/v1/accounts/(\d{4,20})/risk", parsed.path)
+        if match:
+            if not client_authed(self.headers.get("Authorization", "")):
+                return self._send(401, {"error": "Unauthorized"})
+            login = match.group(1)
+            try:
+                payload = self._read_json()
+                if not isinstance(payload, dict):
+                    raise ValueError("Risk settings must be an object.")
+                multiplier = float(payload.get("volume_multiplier", 1))
+                max_positions = int(payload.get("max_positions", 0))
+            except (json.JSONDecodeError, ValueError, TypeError, AttributeError) as error:
+                return self._send(400, {"error": str(error)})
+            if not math.isfinite(multiplier) or not 0.01 <= multiplier <= 100:
+                return self._send(400, {"error": "volume_multiplier must be between 0.01 and 100."})
+            if not 0 <= max_positions <= 50:
+                return self._send(400, {"error": "max_positions must be between 0 (unlimited) and 50."})
+            with db_session() as db:
+                account = db.execute("SELECT login FROM accounts WHERE login=?", (login,)).fetchone()
+                if not account:
+                    return self._send(404, {"error": "Unknown account."})
+                db.execute(
+                    "UPDATE accounts SET volume_multiplier=?,max_positions=?,updated_at=? WHERE login=?",
+                    (multiplier, max_positions, time.time(), login),
+                )
+            return self._send(200, {
+                "login": login,
+                "volume_multiplier": multiplier,
+                "max_positions": max_positions,
+            })
         match = re.fullmatch(r"/v1/accounts/(\d{4,20})/mentor", parsed.path)
         if match:
             if not client_authed(self.headers.get("Authorization", "")):
@@ -1886,6 +1948,36 @@ class BridgeServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
+def _log_daily_summary() -> None:
+    """Once a day, write a one-line health summary to the log so issues can be
+    reviewed in the daily file without watching the console."""
+    while True:
+        time.sleep(86_400)
+        try:
+            day_ago = time.time() - 86_400
+            with db_session() as db:
+                placed = db.execute(
+                    "SELECT COUNT(*) AS c FROM orders WHERE status='placed' AND updated_at>?", (day_ago,)
+                ).fetchone()["c"]
+                failed = db.execute(
+                    "SELECT COUNT(*) AS c FROM orders WHERE status IN ('failed','rejected') AND updated_at>?",
+                    (day_ago,),
+                ).fetchone()["c"]
+                queued = db.execute("SELECT COUNT(*) AS c FROM orders WHERE status='queued'").fetchone()["c"]
+                active = db.execute("SELECT COUNT(*) AS c FROM accounts WHERE is_active=1").fetchone()["c"]
+            try:
+                running = len(tm.running_logins(ttl=0))
+            except RuntimeError:
+                running = -1
+            LOG.info(
+                "Daily summary (last 24h): %d orders placed, %d failed/rejected, %d still queued; "
+                "%d active accounts, %d terminals running.",
+                placed, failed, queued, active, running,
+            )
+        except Exception as error:  # never let the summary thread die
+            LOG.error("Daily summary failed: %s", error)
+
+
 def main() -> None:
     logging.basicConfig(
         level=os.environ.get("SKUD_LOG_LEVEL", "INFO").upper(),
@@ -1895,6 +1987,15 @@ def main() -> None:
         raise SystemExit("Set SKUD_BRIDGE_KEY (32+ characters) before starting.")
     with db_session():
         pass
+    log_dir = Path(os.environ.get("SKUD_LOG_DIR", ROOT / "logs"))
+    log_dir.mkdir(parents=True, exist_ok=True)
+    file_handler = logging.handlers.TimedRotatingFileHandler(
+        log_dir / "bridge.log", when="midnight", backupCount=30, encoding="utf-8",
+    )
+    file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logging.getLogger().addHandler(file_handler)
+    LOG.info("Logging to %s (rotates daily at midnight, keeps 30 days).", log_dir / "bridge.log")
+    threading.Thread(target=_log_daily_summary, daemon=True).start()
     host = os.environ.get("SKUD_HOST", "127.0.0.1")
     port = int(os.environ.get("SKUD_PORT", "8765"))
     server = BridgeServer((host, port), BridgeHandler)
