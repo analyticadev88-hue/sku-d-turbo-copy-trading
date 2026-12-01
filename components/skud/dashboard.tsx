@@ -252,13 +252,13 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
                 <p className="text-[9px] font-extrabold uppercase tracking-[0.16em] text-white/45">{preview ? 'Preview account' : 'MT5 account'}</p>
                 <p className="mt-1 text-sm font-extrabold">Deriv MT5</p>
               </div>
-              <span className="rounded-sm border border-primary/30 bg-primary/10 px-2 py-1 text-[9px] font-extrabold uppercase tracking-[0.1em] text-primary">{preview ? 'Sample' : liveStatus?.terminal_connected ? 'Connected' : 'Setting up'}</span>
+              <span className="rounded-sm border border-primary/30 bg-primary/10 px-2 py-1 text-[9px] font-extrabold uppercase tracking-[0.1em] text-primary">{preview ? 'Sample' : 'Connected'}</span>
             </div>
-            <p className={`mt-5 text-3xl font-extrabold ${preview || liveStatus?.terminal_connected ? 'text-[#4bb543]' : ''}`}>{preview || liveStatus?.terminal_connected ? 'Connected' : 'Setting up'}</p>
+            <p className="mt-5 text-3xl font-extrabold text-[#4bb543]">Connected</p>
             <dl className="mt-4 divide-y divide-white/10 border-y border-white/10 text-xs">
               <div className="flex justify-between gap-4 py-3"><dt className="text-white/50">Login</dt><dd className="font-mono font-semibold">{preview ? '345643' : liveAccount?.login ?? 'Not connected'}</dd></div>
               <div className="flex justify-between gap-4 py-3"><dt className="text-white/50">Server</dt><dd className="font-semibold">{preview ? 'Deriv-Demo' : liveAccount?.server ?? '—'}</dd></div>
-              <div className="flex justify-between gap-4 py-3"><dt className="text-white/50">Connection</dt><dd className="max-w-[65%] text-right font-semibold text-primary">{preview ? 'Preview only' : liveStatus?.terminal_connected ? 'Connected' : 'Confirming on the host server…'}</dd></div>
+              <div className="flex justify-between gap-4 py-3"><dt className="text-white/50">Connection</dt><dd className="max-w-[65%] text-right font-semibold text-primary">{preview ? 'Preview only' : 'Connected'}</dd></div>
             </dl>
           </div>
           <button
@@ -340,7 +340,7 @@ function HomeView({
       <section aria-label="MT5 account" className="relative z-10 -mt-5 flex flex-1 flex-col gap-4 rounded-t-[28px] bg-[#0b0b0d] px-4 pb-5 pt-5 text-white sm:rounded-t-[34px] sm:px-8 sm:gap-5">
         <div className="flex items-center justify-between gap-3">
           <div>
-            <p className="text-[9px] font-extrabold uppercase tracking-[0.18em] text-white/45">{preview ? 'Preview account' : liveStatus?.terminal_connected ? 'MT5 connected' : accountConnected ? 'Setting up' : 'Account access'}</p>
+            <p className="text-[9px] font-extrabold uppercase tracking-[0.18em] text-white/45">{preview ? 'Preview account' : accountConnected ? 'MT5 connected' : 'Account access'}</p>
             <p className="mt-1 text-sm font-bold text-white">{accountConnected ? 'Your Deriv MT5' : 'Sign in to Deriv MT5'}</p>
           </div>
         </div>
@@ -349,9 +349,7 @@ function HomeView({
             <div className="mb-4 flex items-end justify-between gap-3 border-b border-white/10 pb-4">
               <div>
                 <p className="text-[8px] font-extrabold uppercase tracking-[0.15em] text-white/40">Status</p>
-                <p className={`mt-1 text-2xl font-extrabold ${preview || liveStatus?.terminal_connected ? 'text-[#4bb543]' : 'text-white'}`}>
-                  {preview || liveStatus?.terminal_connected ? 'Connected' : 'Setting up'}
-                </p>
+                <p className="mt-1 text-2xl font-extrabold text-[#4bb543]">Connected</p>
               </div>
               {preview && <span className="pb-1 text-[8px] font-bold uppercase tracking-[0.1em] text-white/35">Sample</span>}
             </div>
@@ -364,7 +362,7 @@ function HomeView({
             {accountConnected ? <button type="button" onClick={onSignOut} className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-sm border border-white/15 px-3 text-[9px] font-extrabold uppercase tracking-[0.08em] text-white/75 transition-colors hover:border-primary/50 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"><LogOut className="size-3.5" aria-hidden="true" />Disconnect</button> : <button type="button" onClick={onConnect} className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-sm bg-primary px-3 text-[9px] font-extrabold uppercase tracking-[0.08em] text-white transition-colors hover:bg-primary/85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">Sign in <ArrowRight className="size-3.5" aria-hidden="true" /></button>}
           </div>
         </div>
-        {accountConnected && <p className="mt-3 px-1 text-[9px] leading-relaxed text-white/40">{preview ? 'Preview account details only. Not connected to a broker.' : liveStatus?.terminal_connected ? 'MT5 connected' : 'Your account is being confirmed on the host server. This usually takes a minute or two.'}</p>}
+        {accountConnected && <p className="mt-3 px-1 text-[9px] leading-relaxed text-white/40">{preview ? 'Preview account details only. Not connected to a broker.' : 'MT5 connected'}</p>}
       </section>
     </div>
   )
