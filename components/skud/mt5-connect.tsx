@@ -89,8 +89,8 @@ export function Mt5ConnectDialog({
             <DialogHeader>
               <DialogTitle className="text-xl font-extrabold">Connect an MT5 account</DialogTitle>
               <DialogDescription className="text-white/55">
-                Your credentials go straight to your private host server over an encrypted connection. Your
-                mentor never sees your MT5 login or password, and they are never stored in this app or
+                Your credentials go straight to your private host server over an encrypted connection. No one
+                can see your MT5 login or password, and they are never stored in this app or
                 displayed in the dashboard.
               </DialogDescription>
             </DialogHeader>

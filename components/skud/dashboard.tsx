@@ -22,6 +22,7 @@ import { clearClientSessionId, loadClientSessionId } from './client-session'
 import { DerivMark } from './deriv-logo'
 import { MaintenanceModal } from './maintenance-modal'
 import { Mt5ConnectDialog } from './mt5-connect'
+import { RiskSettings } from './risk-settings'
 
 const DEFAULT_MENTOR_ID = 'SkudTurbo'
 
@@ -423,6 +424,8 @@ function ProfileView({
           </span>
         </div>
       </section>
+
+      {!preview && <RiskSettings />}
 
       <section aria-labelledby="profile-details" className="flex flex-col gap-3">
         <h2 id="profile-details" className="text-[10px] font-extrabold uppercase tracking-[0.18em] text-muted-foreground">Personal details</h2>

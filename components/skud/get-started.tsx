@@ -23,7 +23,7 @@ export function GetStarted() {
           <span className="flex flex-col gap-0.5">
             <span className="text-sm font-extrabold leading-none">SkuD Turbo</span>
             <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-white/60">
-              Copy trading
+              Automated trading
             </span>
           </span>
         </Link>
@@ -49,7 +49,7 @@ export function GetStarted() {
             Welcome to SkuD Turbo.
           </h1>
           <p className="mt-6 max-w-lg text-pretty leading-relaxed text-white/65">
-            Your hosting is active and your account is approved. Connect your Deriv MT5 account to start copy trading.
+            Your hosting is active and your account is approved. Connect your Deriv MT5 account to start automated trading.
           </p>
 
           <button
