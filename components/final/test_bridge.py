@@ -88,6 +88,8 @@ class BridgeTests(unittest.TestCase):
             db.execute("DELETE FROM trade_events")
             db.execute("DELETE FROM mentors")
             db.execute("DELETE FROM accounts")
+        bridge._zero_since.clear()
+        bridge._last_woken_login = None
 
     def test_database_schema_is_initialized_once_per_path(self):
         path = Path(self.temp_dir.name) / "initialized-once.sqlite3"
@@ -1169,10 +1171,14 @@ class BridgeTests(unittest.TestCase):
     def test_single_launch_prompt_launches_only_that_account(self):
         self.provision(login="111111", mentor_id="mentor-skud-01")
         self.provision(login="222222", mentor_id="mentor-skud-01")
+        with bridge.db_session() as db:
+            db.execute("UPDATE accounts SET asleep=1 WHERE login='222222'")
         with patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure:
             bridge._launch_single_login("222222")
         ensure.assert_called_once()
         self.assertEqual(ensure.call_args.args[0]["login"], "222222")
+        # An explicit operator launch wakes a sleeping account.
+        self.assertEqual(self._asleep_flag("222222"), 0)
 
     def test_single_launch_prompt_rejects_unknown_or_inactive(self):
         self.provision(login="111111", mentor_id="mentor-skud-01")
@@ -1236,6 +1242,126 @@ class BridgeTests(unittest.TestCase):
         with bridge.db_session() as db:
             row = db.execute("SELECT volume FROM orders WHERE status='queued'").fetchone()
         self.assertAlmostEqual(row["volume"], 0.1)
+
+    def _report_balance(self, login, balance):
+        status, _ = self.request("/v1/terminal/status", "POST", "test-ea-token",
+                                 {"login": login, "connected": True, "message": "ok",
+                                  "server": "DerivSVG-Server-02", "balance": balance, "currency": "USD"})
+        self.assertEqual(status, 200)
+
+    def _asleep_flag(self, login):
+        with bridge.db_session() as db:
+            return db.execute("SELECT asleep FROM accounts WHERE login=?", (login,)).fetchone()["asleep"]
+
+    def test_zero_balance_terminal_is_paused_after_sustained_zero(self):
+        self.provision(login="123456")
+        self._report_balance("123456", 0)
+        with patch.object(bridge.tm, "running_logins", return_value={"123456"}), \
+             patch.object(bridge.tm, "stop_account_terminal") as stop, \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")):
+            bridge.patrol_zero_balances(now=time.time())
+            stop.assert_not_called()
+            # Simulate the zero balance having persisted past the sleep threshold.
+            bridge._zero_since["123456"] = time.time() - bridge.ZERO_BALANCE_SLEEP_AFTER - 5
+            bridge.patrol_zero_balances(now=time.time())
+            stop.assert_called_once()
+        self.assertEqual(self._asleep_flag("123456"), 1)
+
+    def test_funded_account_is_never_paused(self):
+        self.provision(login="123456")
+        self._report_balance("123456", 250.0)
+        with patch.object(bridge.tm, "running_logins", return_value={"123456"}), \
+             patch.object(bridge.tm, "stop_account_terminal") as stop:
+            bridge.patrol_zero_balances(now=time.time())
+            bridge.patrol_zero_balances(now=time.time() + bridge.ZERO_BALANCE_SLEEP_AFTER + 5)
+            stop.assert_not_called()
+        self.assertEqual(self._asleep_flag("123456"), 0)
+
+    def test_woken_sleeper_with_funds_resumes_copying(self):
+        self.provision(login="123456")
+        with bridge.db_session() as db:
+            db.execute("UPDATE accounts SET asleep=1,updated_at=? WHERE login='123456'",
+                       (time.time() - 10_000,))
+        with patch.object(bridge.tm, "stop_account_terminal") as stop, \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure:
+            bridge.funds_check_pass(now=time.time())
+            ensure.assert_called_once()
+            self.assertEqual(bridge._last_woken_login, "123456")
+            self._report_balance("123456", 250.0)
+            bridge.funds_check_pass(now=time.time() + 60)
+            stop.assert_not_called()
+        self.assertEqual(self._asleep_flag("123456"), 0)
+
+    def test_woken_sleeper_without_funds_is_paused_again(self):
+        self.provision(login="123456")
+        with bridge.db_session() as db:
+            db.execute("UPDATE accounts SET asleep=1,updated_at=? WHERE login='123456'",
+                       (time.time() - 10_000,))
+        with patch.object(bridge.tm, "stop_account_terminal") as stop, \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")):
+            bridge.funds_check_pass(now=time.time())
+            self._report_balance("123456", 0)
+            bridge.funds_check_pass(now=time.time() + 60)
+            stop.assert_called_once()
+        self.assertEqual(self._asleep_flag("123456"), 1)
+
+    def test_boot_classification_pauses_last_known_zero_accounts(self):
+        self.provision(login="111111")
+        self.provision(login="222222")
+        self.provision(login="333333")
+        self._report_balance("111111", 0)
+        self._report_balance("222222", 300.0)
+        # 333333 never reported: benefit of the doubt, it launches normally.
+        with patch.object(bridge.tm, "running_logins", return_value=set()):
+            bridge.classify_zero_balance_sleepers()
+        self.assertEqual(self._asleep_flag("111111"), 1)
+        self.assertEqual(self._asleep_flag("222222"), 0)
+        self.assertEqual(self._asleep_flag("333333"), 0)
+
+    def test_sleeping_accounts_receive_no_copies(self):
+        self.register_mentor()
+        self.provision(login="111111", mentor_id="mentor-skud-01")
+        self.provision(login="222222", mentor_id="mentor-skud-01")
+        with bridge.db_session() as db:
+            db.execute("UPDATE accounts SET asleep=1 WHERE login='222222'")
+        status, body = self.mentor_event()
+        self.assertEqual(status, 202)
+        self.assertEqual(json.loads(body)["queued"], 1)
+
+    def test_reconnecting_wakes_a_sleeping_account(self):
+        self.provision(login="123456")
+        with bridge.db_session() as db:
+            db.execute("UPDATE accounts SET asleep=1 WHERE login='123456'")
+        self.provision(login="123456")
+        self.assertEqual(self._asleep_flag("123456"), 0)
+
+    def test_reconcile_leaves_sleeping_accounts_paused(self):
+        self.provision(login="111111")
+        self.provision(login="222222")
+        with bridge.db_session() as db:
+            db.execute("UPDATE accounts SET asleep=1 WHERE login='222222'")
+        with patch.object(bridge.tm, "running_logins", return_value=set()), \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure:
+            result = bridge.reconcile_missing_terminals()
+        launched = [item["login"] for item in result["results"]]
+        self.assertEqual(launched, ["111111"])
+        ensure.assert_called_once()
+
+    def test_pause_endpoint_stops_and_skips_future_bringups(self):
+        self.provision(login="123456")
+        self.assertEqual(self.request("/v1/accounts/123456/pause", "POST")[0], 401)
+        self.assertEqual(self.request("/v1/accounts/999999/pause", "POST", BRIDGE_KEY)[0], 404)
+        with patch.object(bridge.tm, "stop_account_terminal") as stop:
+            status, body = self.request("/v1/accounts/123456/pause", "POST", BRIDGE_KEY)
+        self.assertEqual(status, 200, body)
+        stop.assert_called_once()
+        self.assertEqual(self._asleep_flag("123456"), 1)
+        # A paused account is skipped by the next bring-up entirely.
+        with patch.object(bridge.tm, "running_logins", return_value=set()), \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure:
+            result = bridge.reconcile_missing_terminals()
+        self.assertEqual([item["login"] for item in result["results"]], [])
+        ensure.assert_not_called()
 
     def test_delivery_summary_logged_once_all_copies_final(self):
         self.register_mentor()

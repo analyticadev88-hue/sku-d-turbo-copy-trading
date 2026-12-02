@@ -52,15 +52,25 @@ CLOSE_STATUSES = {"closed", "failed"}
 ORDER_TTL_SECONDS = float(os.environ.get("SKUD_ORDER_TTL_SECONDS", "600"))
 # Orders/closes claimed by an EA that then died are swept after this long.
 CLAIM_TIMEOUT_SECONDS = float(os.environ.get("SKUD_CLAIM_TIMEOUT_SECONDS", "300"))
+# Zero-balance resource saving: empty student terminals are paused after this
+# long at zero, and paused accounts get a rotating wake-up funds check.
+ZERO_BALANCE_SLEEP_AFTER = float(os.environ.get("SKUD_ZERO_BALANCE_SLEEP_AFTER", "3600"))
+ZERO_BALANCE_PATROL_INTERVAL = float(os.environ.get("SKUD_ZERO_BALANCE_PATROL_INTERVAL", "600"))
+# One paused account is woken for a funds check this often (one by one).
+ZERO_BALANCE_CHECK_INTERVAL = float(os.environ.get("SKUD_ZERO_BALANCE_CHECK_INTERVAL", "150"))
 _DB_INIT_LOCK = threading.Lock()
 _INITIALIZED_DB_PATHS: set[str] = set()
 
 
 def _initialize_db(path: Path) -> sqlite3.Connection:
     path = path or DB_PATH
-    connection = sqlite3.connect(path, timeout=10)
+    connection = sqlite3.connect(path, timeout=30)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA journal_mode=WAL")
+    # NORMAL sync in WAL mode: commits no longer fsync while holding the write
+    # lock (checkpoints persist in the background), so one slow disk moment
+    # cannot stall every other writer into "database is locked".
+    connection.execute("PRAGMA synchronous=NORMAL")
     connection.execute(
         """CREATE TABLE IF NOT EXISTS orders (
             id TEXT PRIMARY KEY,
@@ -208,6 +218,8 @@ def _initialize_db(path: Path) -> sqlite3.Connection:
         connection.execute("ALTER TABLE accounts ADD COLUMN volume_multiplier REAL NOT NULL DEFAULT 1")
     if "max_positions" not in account_columns:
         connection.execute("ALTER TABLE accounts ADD COLUMN max_positions INTEGER NOT NULL DEFAULT 0")
+    if "asleep" not in account_columns:
+        connection.execute("ALTER TABLE accounts ADD COLUMN asleep INTEGER NOT NULL DEFAULT 0")
     if "role" not in account_columns:
         connection.execute("ALTER TABLE accounts ADD COLUMN role TEXT NOT NULL DEFAULT 'student'")
     connection.execute(
@@ -283,8 +295,9 @@ def connect_db(path: Path | None = None) -> sqlite3.Connection:
                 connection = _initialize_db(db_path)
                 _INITIALIZED_DB_PATHS.add(cache_key)
                 return connection
-    connection = sqlite3.connect(db_path, timeout=10)
+    connection = sqlite3.connect(db_path, timeout=30)
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA synchronous=NORMAL")
     return connection
 
 
@@ -598,7 +611,7 @@ def reconcile_missing_terminals() -> dict:
     """Launch active accounts whose managed MT5 terminal is not currently running."""
     running = tm.running_logins(ttl=0)
     with db_session() as db:
-        rows = db.execute(f"SELECT * FROM accounts WHERE is_active=1 ORDER BY created_at {_boot_order()}").fetchall()
+        rows = db.execute(f"SELECT * FROM accounts WHERE is_active=1 AND asleep=0 ORDER BY created_at {_boot_order()}").fetchall()
     results = []
     for row in rows:
         login = row["login"]
@@ -634,7 +647,7 @@ def launch_missing_batch(limit: int) -> dict:
     """
     running = tm.running_logins(ttl=0)
     with db_session() as db:
-        rows = db.execute(f"SELECT * FROM accounts WHERE is_active=1 ORDER BY created_at {_boot_order()}").fetchall()
+        rows = db.execute(f"SELECT * FROM accounts WHERE is_active=1 AND asleep=0 ORDER BY created_at {_boot_order()}").fetchall()
     results = []
     remaining = 0
     budget = max(1, int(limit))
@@ -723,16 +736,16 @@ class BridgeHandler(BaseHTTPRequestHandler):
             body = str(payload).encode("utf-8")
         else:
             body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        origin = self.headers.get("Origin")
-        if origin and origin == ALLOWED_ORIGIN:
-            self.send_header("Access-Control-Allow-Origin", origin)
-            self.send_header("Vary", "Origin")
-        self.end_headers()
         try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            origin = self.headers.get("Origin")
+            if origin and origin == ALLOWED_ORIGIN:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+            self.end_headers()
             if body:
                 self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -962,6 +975,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     if not row["is_active"]:
                         state = "inactive"
                         message = "This MT5 account is inactive."
+                    elif row["asleep"]:
+                        state = "sleeping"
+                        message = "Paused: zero balance. The terminal restarts automatically when funds arrive."
                     elif has_heartbeat and heartbeat_fresh and reported_server != row["server"]:
                         state = "server_mismatch"
                         message = (
@@ -1013,6 +1029,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         "mentor_id": row["mentor_id"],
                         "volume_multiplier": row["volume_multiplier"],
                         "max_positions": row["max_positions"],
+                        "asleep": bool(row["asleep"]),
                         "role": row["role"],
                         "terminal_running": row["login"] in running,
                         "ea_connected": connected,
@@ -1363,7 +1380,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     followers = db.execute(
                         "SELECT a.login,a.volume_multiplier,ts.margin_mode,ts.last_seen FROM accounts a "
                         "LEFT JOIN terminal_status ts ON ts.login=a.login "
-                        "WHERE a.mentor_id=? AND a.is_active=1 AND a.login!=?",
+                        "WHERE a.mentor_id=? AND a.is_active=1 AND a.asleep=0 AND a.login!=?",
                         (event["mentor_id"], event["login"]),
                     ).fetchall()
                     for follower in followers:
@@ -1469,7 +1486,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     db.execute(
                         "UPDATE accounts SET password=?,server=?,folder_path=?,mentor_id=CASE WHEN ?='' THEN mentor_id ELSE ? END,"
                         "role=CASE WHEN ?='' THEN role ELSE ? END,volume_multiplier=?,"
-                        "is_active=1,updated_at=? WHERE login=?",
+                        "is_active=1,asleep=0,updated_at=? WHERE login=?",
                         (account["password"], account["server"], folder_path, account["mentor_id"], account["mentor_id"],
                          role_value, role_value, account["volume_multiplier"], now, account["login"]),
                     )
@@ -1559,6 +1576,24 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     (time.time(), match.group(1)),
                 )
             return self._send(200, {"status": "deactivated", "login": match.group(1), "terminal_stopped": True})
+        match = re.fullmatch(r"/v1/accounts/(\d{4,20})/pause", parsed.path)
+        if match:
+            if not client_authed(self.headers.get("Authorization", "")):
+                return self._send(401, {"error": "Unauthorized"})
+            login = match.group(1)
+            with db_session() as db:
+                account = db.execute("SELECT folder_path FROM accounts WHERE login=?", (login,)).fetchone()
+            if not account:
+                return self._send(404, {"error": "Unknown account."})
+            try:
+                tm.stop_account_terminal(account["folder_path"])
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+                return self._send(503, {"error": f"Could not stop this account's MT5 terminal: {error}"})
+            with db_session() as db:
+                db.execute("UPDATE accounts SET asleep=1,updated_at=? WHERE login=?", (time.time(), login))
+            LOG.info("Login %s paused by the operator — terminal stopped, skipped by bring-ups; "
+                     "the funds rotation re-checks it automatically.", login)
+            return self._send(200, {"login": login, "paused": True})
         match = re.fullmatch(r"/v1/accounts/(\d{4,20})/risk", parsed.path)
         if match:
             if not client_authed(self.headers.get("Authorization", "")):
@@ -1927,6 +1962,9 @@ def _launch_single_login(login: str) -> None:
         return
     ok, message = tm.ensure_terminal(dict(account))
     if ok:
+        # An explicit single-launch is the operator waking this account.
+        with db_session() as db:
+            db.execute("UPDATE accounts SET asleep=0,updated_at=? WHERE login=?", (time.time(), login))
         LOG.info("Single launch for login %s: %s", login, message)
     else:
         LOG.error("Single launch for login %s failed: %s", login, message)
@@ -1964,6 +2002,141 @@ class BridgeServer(ThreadingHTTPServer):
     # is actually alive.
     request_queue_size = 128
     daemon_threads = True
+
+
+_zero_since: dict[str, float] = {}
+_last_woken_login: str | None = None
+
+
+def _pause_zero_balance_terminal(row: sqlite3.Row, now: float, reason: str) -> bool:
+    try:
+        tm.stop_account_terminal(row["folder_path"])
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+        LOG.warning("Could not pause zero-balance terminal %s: %s", row["login"], error)
+        return False
+    with db_session() as db:
+        db.execute("UPDATE accounts SET asleep=1,updated_at=? WHERE login=?", (now, row["login"]))
+    _zero_since.pop(row["login"], None)
+    LOG.info("Login %s: %s — terminal paused to free resources. It restarts automatically when funds arrive.",
+             row["login"], reason)
+    return True
+
+
+def patrol_zero_balances(now: float | None = None) -> None:
+    """Pause running student terminals that have reported a zero balance
+    continuously for ZERO_BALANCE_SLEEP_AFTER, freeing their RAM/CPU."""
+    now = time.time() if now is None else now
+    with db_session() as db:
+        rows = db.execute(
+            "SELECT a.login,a.folder_path,a.asleep,ts.balance,ts.last_seen FROM accounts a "
+            "LEFT JOIN terminal_status ts ON ts.login=a.login "
+            "WHERE a.is_active=1 AND a.role='student'"
+        ).fetchall()
+    try:
+        running = tm.running_logins(ttl=0)
+    except RuntimeError:
+        return
+    for row in rows:
+        if row["asleep"]:
+            continue
+        fresh = row["last_seen"] is not None and now - row["last_seen"] < HEARTBEAT_STALE_SEC * 4
+        zero = (row["balance"] or 0) <= 0
+        if fresh and zero and row["login"] in running:
+            first_seen = _zero_since.setdefault(row["login"], now)
+            if now - first_seen >= ZERO_BALANCE_SLEEP_AFTER:
+                _pause_zero_balance_terminal(
+                    row, now,
+                    f"zero balance for over {ZERO_BALANCE_SLEEP_AFTER / 60:.0f} minutes",
+                )
+        else:
+            _zero_since.pop(row["login"], None)
+
+
+def funds_check_pass(now: float | None = None) -> None:
+    """One step of the continuous one-by-one funds rotation over paused
+    accounts: judge the account woken last pass (funded stays up and resumes
+    copying, empty is paused again), then wake the next one in line."""
+    global _last_woken_login
+    now = time.time() if now is None else now
+    with db_session() as db:
+        rows = db.execute(
+            "SELECT a.*,ts.balance,ts.last_seen,ts.currency FROM accounts a "
+            "LEFT JOIN terminal_status ts ON ts.login=a.login "
+            "WHERE a.is_active=1 AND a.role='student' AND a.asleep=1"
+        ).fetchall()
+
+    evaluated_login = None
+    if _last_woken_login:
+        evaluated_login = _last_woken_login
+        _last_woken_login = None
+        row = next((r for r in rows if r["login"] == evaluated_login), None)
+        if row:
+            fresh = row["last_seen"] is not None and now - row["last_seen"] < ZERO_BALANCE_CHECK_INTERVAL * 2
+            if fresh and (row["balance"] or 0) > 0:
+                with db_session() as db:
+                    db.execute("UPDATE accounts SET asleep=0,updated_at=? WHERE login=?", (now, row["login"]))
+                LOG.info("Login %s now has funds (%.2f %s) — terminal stays up, copying resumed.",
+                         row["login"], row["balance"], row["currency"] or "")
+            else:
+                if not _pause_zero_balance_terminal(row, now, "still no funds"):
+                    return
+                LOG.info("Login %s still has no funds — terminal paused again.", row["login"])
+
+    pool = [row for row in rows if row["login"] != evaluated_login]
+    if pool:
+        candidate = min(pool, key=lambda r: r["updated_at"] or 0)
+        try:
+            launched, message = tm.ensure_terminal(dict(candidate))
+        except Exception as error:
+            LOG.warning("Funds check for paused login %s could not launch its terminal: %s",
+                        candidate["login"], error)
+            return
+        if launched:
+            _last_woken_login = candidate["login"]
+            LOG.info("Checking funds for paused login %s (one-by-one rotation).", candidate["login"])
+        else:
+            LOG.warning("Funds check for paused login %s failed to launch: %s",
+                        candidate["login"], message)
+
+
+def classify_zero_balance_sleepers() -> None:
+    """At boot, accounts whose last reported balance was zero start paused and
+    go straight into the one-by-one funds rotation, so a bring-up only launches
+    accounts that can actually trade instead of the whole fleet at once."""
+    try:
+        running = tm.running_logins(ttl=0)
+    except RuntimeError:
+        running = set()
+    placeholders = ",".join("?" for _ in running)
+    exclude_running = f"AND login NOT IN ({placeholders})" if running else ""
+    with db_session() as db:
+        marked = db.execute(
+            "UPDATE accounts SET asleep=1,updated_at=? WHERE is_active=1 AND asleep=0 AND role='student' "
+            "AND login IN (SELECT login FROM terminal_status WHERE balance_updated_at IS NOT NULL AND balance<=0) "
+            f"{exclude_running}",
+            (time.time(), *running),
+        ).rowcount
+    if marked:
+        LOG.info("Boot: %d account(s) last reported a zero balance — starting paused; "
+                 "the funds rotation will check them one by one.", marked)
+
+
+def _zero_balance_patrol_loop() -> None:
+    while True:
+        time.sleep(ZERO_BALANCE_PATROL_INTERVAL)
+        try:
+            patrol_zero_balances()
+        except Exception as error:  # never let the patrol thread die
+            LOG.error("Zero-balance patrol failed: %s", error)
+
+
+def _funds_check_loop() -> None:
+    while True:
+        time.sleep(ZERO_BALANCE_CHECK_INTERVAL)
+        try:
+            funds_check_pass()
+        except Exception as error:  # never let the funds loop die
+            LOG.error("Funds check failed: %s", error)
 
 
 def summarize_deliveries(backfill: bool = False) -> None:
@@ -2063,6 +2236,9 @@ def main() -> None:
     threading.Thread(target=_log_daily_summary, daemon=True).start()
     summarize_deliveries(backfill=True)
     threading.Thread(target=_delivery_summary_loop, daemon=True).start()
+    classify_zero_balance_sleepers()
+    threading.Thread(target=_zero_balance_patrol_loop, daemon=True).start()
+    threading.Thread(target=_funds_check_loop, daemon=True).start()
     host = os.environ.get("SKUD_HOST", "127.0.0.1")
     port = int(os.environ.get("SKUD_PORT", "8765"))
     server = BridgeServer((host, port), BridgeHandler)

@@ -32,6 +32,7 @@ const STATUS_LABELS: Record<string, string> = {
   disconnected: 'Disconnected',
   starting: 'Starting MT5',
   inactive: 'Inactive',
+  sleeping: 'Sleeping (no funds)',
   provisioning_error: 'Provisioning failed',
   not_registered: 'Bridge account missing',
 }
@@ -44,7 +45,7 @@ function timestampLabel(timestamp: number | null) {
 function statusTone(state: string) {
   if (state === 'connected') return 'border-[#4bb543]/40 text-[#4bb543]'
   if (state === 'starting' || state === 'mode_unknown') return 'border-amber-400/40 text-amber-300'
-  if (state === 'inactive') return 'border-white/20 text-white/45'
+  if (state === 'inactive' || state === 'sleeping') return 'border-white/20 text-white/45'
   return 'border-primary/40 text-primary'
 }
 
@@ -138,7 +139,7 @@ export function AdminConnected() {
     account.is_active && account.ea_connected,
   ).length ?? 0
   const attentionCount = accounts?.filter((account) =>
-    account.is_active && account.state !== 'connected',
+    account.is_active && account.state !== 'connected' && account.state !== 'sleeping',
   ).length ?? 0
 
   return (
