@@ -20,11 +20,8 @@ type ServerPaySummary = {
   showModal: boolean
 }
 
-const DISMISS_KEY = 'skud-server-pay-dismissed'
-
 export function ServerPayModal() {
   const [summary, setSummary] = useState<ServerPaySummary | null>(null)
-  const [dismissed, setDismissed] = useState(false)
   const [verifying, setVerifying] = useState(false)
   const [verifyError, setVerifyError] = useState<string | null>(null)
 
@@ -125,16 +122,6 @@ export function ServerPayModal() {
           className="mt-4 inline-flex min-h-11 w-full items-center justify-center rounded-md bg-primary px-4 text-xs font-extrabold uppercase tracking-[0.1em] text-white transition-colors hover:bg-primary/85 disabled:cursor-wait disabled:opacity-60"
         >
           {verifying ? 'Checking payment…' : 'Card updated'}
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            sessionStorage.setItem(DISMISS_KEY, '1')
-            setDismissed(true)
-          }}
-          className="mt-3 inline-flex min-h-11 w-full items-center justify-center rounded-md border border-white/15 px-4 text-xs font-extrabold uppercase tracking-[0.1em] text-white/65 transition-colors hover:border-primary/50 hover:text-white"
-        >
-          Remind me later
         </button>
       </DialogContent>
     </Dialog>

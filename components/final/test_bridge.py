@@ -1399,6 +1399,20 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(json.loads(body)["launched"])
         self.assertEqual(self._asleep_flag("123456"), 0)
 
+    def test_restart_endpoint_stops_then_launches(self):
+        self.provision(login="123456")
+        with bridge.db_session() as db:
+            db.execute("UPDATE accounts SET asleep=1 WHERE login='123456'")
+        with patch.object(bridge.tm, "stop_account_terminal") as stop, \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure:
+            status, body = self.request("/v1/accounts/123456/restart", "POST", BRIDGE_KEY)
+        self.assertEqual(status, 200, body)
+        stop.assert_called_once()
+        ensure.assert_called_once()
+        # An operator restart also wakes a paused account.
+        self.assertEqual(self._asleep_flag("123456"), 0)
+        self.assertEqual(self.request("/v1/accounts/999999/restart", "POST", BRIDGE_KEY)[0], 404)
+
     def test_pause_endpoint_stops_and_skips_future_bringups(self):
         self.provision(login="123456")
         self.assertEqual(self.request("/v1/accounts/123456/pause", "POST")[0], 401)

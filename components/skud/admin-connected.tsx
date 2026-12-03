@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { RefreshCw, Search, UserX } from 'lucide-react'
+import { RefreshCw, Search, UserX, Zap } from 'lucide-react'
 import { getBrowserSupabase } from '@/lib/supabase'
 
 type ConnectedAccount = {
@@ -33,7 +33,7 @@ export function AdminConnected() {
   const [sweepBusy, setSweepBusy] = useState(false)
   const [sweepMessage, setSweepMessage] = useState<{ text: string; error: boolean } | null>(null)
   const [query, setQuery] = useState('')
-  const [rowActions, setRowActions] = useState<Record<string, { busy: 'launch' | 'pause' | null; message: string | null; error: boolean }>>({})
+  const [rowActions, setRowActions] = useState<Record<string, { busy: 'launch' | 'pause' | 'restart' | null; message: string | null; error: boolean }>>({})
   const inFlight = useRef(false)
 
   const load = useCallback(async (quiet = false) => {
@@ -109,7 +109,7 @@ export function AdminConnected() {
     }
   }
 
-  async function accountAction(login: string, action: 'launch' | 'pause') {
+  async function accountAction(login: string, action: 'launch' | 'pause' | 'restart') {
     setRowActions((current) => ({
       ...current,
       [login]: { busy: action, message: null, error: false },
@@ -130,7 +130,9 @@ export function AdminConnected() {
       if (!response.ok) throw new Error(result.error ?? result.message ?? 'The request failed.')
       const message = action === 'launch'
         ? 'Terminal starting — the EA reports its balance within ~2 minutes, then it trades or parks itself.'
-        : 'Paused — skipped by bring-ups; the funds rotation re-checks it automatically.'
+        : action === 'restart'
+          ? 'Restarting — fresh terminal and EA within ~2 minutes. If it still goes dark after this, the client needs to fix their MT5 login.'
+          : 'Paused — skipped by bring-ups; the funds rotation re-checks it automatically.'
       setRowActions((current) => ({
         ...current,
         [login]: { busy: null, message, error: false },
@@ -312,14 +314,26 @@ export function AdminConnected() {
                       {rowActions[account.login]?.busy === 'launch' ? 'Starting…' : 'Wake & recheck funds'}
                     </button>
                   ) : (
-                    <button
-                      type="button"
-                      onClick={() => void accountAction(account.login, 'pause')}
-                      disabled={rowActions[account.login]?.busy != null}
-                      className="inline-flex min-h-9 items-center rounded-sm border border-white/15 px-3 text-[9px] font-extrabold uppercase tracking-[0.08em] text-white/70 transition-colors hover:border-primary/50 hover:text-white disabled:cursor-wait disabled:opacity-50"
-                    >
-                      {rowActions[account.login]?.busy === 'pause' ? 'Pausing…' : 'Pause terminal'}
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void accountAction(account.login, 'restart')}
+                        disabled={rowActions[account.login]?.busy != null}
+                        aria-label={`Restart MT5 terminal for ${account.login}`}
+                        className="inline-flex min-h-9 items-center gap-1.5 rounded-sm border border-amber-400/40 px-3 text-[9px] font-extrabold uppercase tracking-[0.08em] text-amber-300 transition-colors hover:border-amber-400/70 hover:text-amber-200 disabled:cursor-wait disabled:opacity-50"
+                      >
+                        <Zap className="size-3.5" aria-hidden="true" />
+                        {rowActions[account.login]?.busy === 'restart' ? 'Restarting…' : 'Restart'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void accountAction(account.login, 'pause')}
+                        disabled={rowActions[account.login]?.busy != null}
+                        className="inline-flex min-h-9 items-center rounded-sm border border-white/15 px-3 text-[9px] font-extrabold uppercase tracking-[0.08em] text-white/70 transition-colors hover:border-primary/50 hover:text-white disabled:cursor-wait disabled:opacity-50"
+                      >
+                        {rowActions[account.login]?.busy === 'pause' ? 'Pausing…' : 'Pause terminal'}
+                      </button>
+                    </>
                   )}
                   {rowActions[account.login]?.message && (
                     <p role="status" className={`text-[11px] leading-relaxed ${rowActions[account.login]?.error ? 'text-primary' : 'text-[#4bb543]'}`}>

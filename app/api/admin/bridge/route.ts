@@ -60,7 +60,7 @@ export async function POST(request: Request) {
     return jsonError('Invalid assignment details.', 400)
   }
 
-  if (payload.action === 'launch' || payload.action === 'pause') {
+  if (payload.action === 'launch' || payload.action === 'pause' || payload.action === 'restart') {
     const login = String(payload.login ?? '').trim()
     if (!/^\d{4,20}$/.test(login)) {
       return jsonError('Enter a valid MT5 login.', 400)
