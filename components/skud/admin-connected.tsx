@@ -144,17 +144,17 @@ export function AdminConnected() {
     }
   }
 
-  const totalCount = accounts?.length ?? 0
-  const connectedCount = accounts?.filter((account) =>
-    account.is_active && account.ea_connected,
-  ).length ?? 0
-  const fundedCount = accounts?.filter((account) =>
-    account.is_active && (account.balance ?? 0) > 0,
-  ).length ?? 0
-  const pausedCount = accounts?.filter((account) => account.state === 'sleeping').length ?? 0
+  const activeAccounts = (accounts ?? []).filter((account) => account.is_active)
+  const totalCount = activeAccounts.length
+  const connectedCount = activeAccounts.filter((account) => account.ea_connected).length
+  const fundedCount = activeAccounts.filter((account) => (account.balance ?? 0) > 0).length
+  const pausedCount = activeAccounts.filter((account) => account.state === 'sleeping').length
+  const notReportingCount = activeAccounts.filter((account) =>
+    account.state !== 'sleeping' && !account.ea_connected,
+  ).length
 
   const trimmedQuery = query.trim()
-  const visibleAccounts = accounts?.filter((account) =>
+  const visibleAccounts = activeAccounts.filter((account) =>
     !trimmedQuery || account.login.includes(trimmedQuery),
   )
 
@@ -215,13 +215,13 @@ export function AdminConnected() {
               <p className="text-xl font-extrabold text-white">{pausedCount}</p>
               <p className="mt-1 text-[9px] font-extrabold uppercase tracking-[0.12em] text-white/45">Paused</p>
             </div>
-            <div className="rounded-xl border border-white/15 bg-[#111114] p-3 text-center">
-              <p className="text-xl font-extrabold text-white">{totalCount}</p>
-              <p className="mt-1 text-[9px] font-extrabold uppercase tracking-[0.12em] text-white/45">Total accounts</p>
+            <div className="rounded-xl border border-primary/35 bg-[#111114] p-3 text-center">
+              <p className="text-xl font-extrabold text-primary">{notReportingCount}</p>
+              <p className="mt-1 text-[9px] font-extrabold uppercase tracking-[0.12em] text-white/45">Not reporting</p>
             </div>
           </div>
           <p className="mt-2 text-[10px] leading-relaxed text-white/40">
-            Connected accounts with funds receive every trade.
+            {totalCount} active MT5 accounts. Connected accounts with funds receive every trade; "Not reporting" means the terminal runs but never checks in — usually a wrong MT5 password.
           </p>
         </>
       )}
@@ -267,7 +267,7 @@ export function AdminConnected() {
       )}
 
       <div className="mt-4 flex flex-col gap-3">
-        {accounts && accounts.length > 0 && visibleAccounts?.length === 0 && (
+        {trimmedQuery && visibleAccounts.length === 0 && (
           <div className="rounded-xl border border-white/15 bg-[#111114] p-5 text-sm text-white/55">
             No client terminals match "{query.trim()}".
           </div>
