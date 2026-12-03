@@ -33,7 +33,7 @@ model User {
   isAdmin         Boolean        @default(false)
   mentorId        String?
   // The mentor's one-off server payment covers this student. Unpaid approved
-  // students count toward the next Whop payment batch in the admin app.
+  // students count toward the next server payment batch in the admin app.
   oneOffServerPay Boolean        @default(false)
   createdAt       DateTime       @default(now())
   updatedAt       DateTime       @updatedAt

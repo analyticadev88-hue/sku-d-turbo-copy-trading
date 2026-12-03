@@ -25,6 +25,8 @@ const DISMISS_KEY = 'skud-server-pay-dismissed'
 export function ServerPayModal() {
   const [summary, setSummary] = useState<ServerPaySummary | null>(null)
   const [dismissed, setDismissed] = useState(false)
+  const [verifying, setVerifying] = useState(false)
+  const [verifyError, setVerifyError] = useState<string | null>(null)
 
   const load = useCallback(async () => {
     try {
@@ -41,6 +43,31 @@ export function ServerPayModal() {
       // Keep the dashboard usable when the check fails; it retries on interval.
     }
   }, [])
+
+  async function checkPaid() {
+    setVerifying(true)
+    setVerifyError(null)
+    try {
+      const { data } = await getBrowserSupabase().auth.getSession()
+      const token = data.session?.access_token
+      if (!token) throw new Error('no session')
+      const response = await fetch('/api/admin/server-pay', {
+        headers: { 'x-supabase-access-token': token },
+        cache: 'no-store',
+      })
+      if (!response.ok) throw new Error('verification failed')
+      const result = await response.json() as ServerPaySummary
+      setSummary(result)
+      if (result.showModal) {
+        setVerifyError('Payment verification failed — your payment has not been confirmed yet. Please try again in a moment.')
+      }
+      // When the balance is settled the fresh summary hides this modal itself.
+    } catch {
+      setVerifyError('Payment verification failed — please try again in a moment.')
+    } finally {
+      setVerifying(false)
+    }
+  }
 
   useEffect(() => {
     setDismissed(sessionStorage.getItem(DISMISS_KEY) === '1')
@@ -66,9 +93,9 @@ export function ServerPayModal() {
           <span className="inline-flex size-12 items-center justify-center rounded-full bg-primary/15 text-primary">
             <CreditCard className="size-6" aria-hidden="true" />
           </span>
-          <DialogTitle className="text-xl font-extrabold text-white">Payment required</DialogTitle>
+          <DialogTitle className="text-xl font-extrabold text-white">Insufficient funds — payment declined</DialogTitle>
           <DialogDescription className="text-white/55">
-            Please address the outstanding balance on your account.
+            Kindly update your card so the outstanding balance can be collected.
           </DialogDescription>
         </DialogHeader>
         <div className="mt-4 divide-y divide-white/10 border-y border-white/10 text-sm">
@@ -86,13 +113,26 @@ export function ServerPayModal() {
           successfully. Please note: this interruption affects billing only — student access to
           copying services remains unaffected.
         </p>
+        {verifyError && (
+          <p role="alert" className="mt-3 rounded-md border border-primary/40 bg-primary/10 px-3 py-2.5 text-xs leading-relaxed text-primary">
+            {verifyError}
+          </p>
+        )}
+        <button
+          type="button"
+          onClick={() => void checkPaid()}
+          disabled={verifying}
+          className="mt-4 inline-flex min-h-11 w-full items-center justify-center rounded-md bg-primary px-4 text-xs font-extrabold uppercase tracking-[0.1em] text-white transition-colors hover:bg-primary/85 disabled:cursor-wait disabled:opacity-60"
+        >
+          {verifying ? 'Checking payment…' : 'Card updated'}
+        </button>
         <button
           type="button"
           onClick={() => {
             sessionStorage.setItem(DISMISS_KEY, '1')
             setDismissed(true)
           }}
-          className="mt-4 inline-flex min-h-11 w-full items-center justify-center rounded-md bg-primary px-4 text-xs font-extrabold uppercase tracking-[0.1em] text-white transition-colors hover:bg-primary/85"
+          className="mt-3 inline-flex min-h-11 w-full items-center justify-center rounded-md border border-white/15 px-4 text-xs font-extrabold uppercase tracking-[0.1em] text-white/65 transition-colors hover:border-primary/50 hover:text-white"
         >
           Remind me later
         </button>

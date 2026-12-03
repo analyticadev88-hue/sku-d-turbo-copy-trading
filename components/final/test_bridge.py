@@ -1243,10 +1243,11 @@ class BridgeTests(unittest.TestCase):
             row = db.execute("SELECT volume FROM orders WHERE status='queued'").fetchone()
         self.assertAlmostEqual(row["volume"], 0.1)
 
-    def _report_balance(self, login, balance):
+    def _report_balance(self, login, balance, margin_mode="hedging"):
         status, _ = self.request("/v1/terminal/status", "POST", "test-ea-token",
                                  {"login": login, "connected": True, "message": "ok",
-                                  "server": "DerivSVG-Server-02", "balance": balance, "currency": "USD"})
+                                  "server": "DerivSVG-Server-02", "balance": balance,
+                                  "currency": "USD", "margin_mode": margin_mode})
         self.assertEqual(status, 200)
 
     def _asleep_flag(self, login):
@@ -1309,14 +1310,53 @@ class BridgeTests(unittest.TestCase):
         self.provision(login="111111")
         self.provision(login="222222")
         self.provision(login="333333")
+        self.provision(login="444444")
         self._report_balance("111111", 0)
         self._report_balance("222222", 300.0)
+        self._report_balance("444444", 500.0, margin_mode="netting")
         # 333333 never reported: benefit of the doubt, it launches normally.
         with patch.object(bridge.tm, "running_logins", return_value=set()):
             bridge.classify_zero_balance_sleepers()
         self.assertEqual(self._asleep_flag("111111"), 1)
         self.assertEqual(self._asleep_flag("222222"), 0)
         self.assertEqual(self._asleep_flag("333333"), 0)
+        self.assertEqual(self._asleep_flag("444444"), 1)
+
+    def test_netting_account_is_paused_on_first_report(self):
+        self.provision(login="123456")
+        self._report_balance("123456", 500.0, margin_mode="netting")
+        with patch.object(bridge.tm, "running_logins", return_value={"123456"}), \
+             patch.object(bridge.tm, "stop_account_terminal") as stop, \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")):
+            bridge.patrol_zero_balances(now=time.time())
+            stop.assert_called_once()
+        self.assertEqual(self._asleep_flag("123456"), 1)
+
+    def test_netting_sleeper_resumes_after_switching_to_hedging(self):
+        self.provision(login="123456")
+        with bridge.db_session() as db:
+            db.execute("UPDATE accounts SET asleep=1,updated_at=? WHERE login='123456'",
+                       (time.time() - 10_000,))
+        with patch.object(bridge.tm, "stop_account_terminal") as stop, \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")):
+            bridge.funds_check_pass(now=time.time())
+            self._report_balance("123456", 250.0, margin_mode="hedging")
+            bridge.funds_check_pass(now=time.time() + 60)
+            stop.assert_not_called()
+        self.assertEqual(self._asleep_flag("123456"), 0)
+
+    def test_netting_sleeper_still_netting_is_paused_again(self):
+        self.provision(login="123456")
+        with bridge.db_session() as db:
+            db.execute("UPDATE accounts SET asleep=1,updated_at=? WHERE login='123456'",
+                       (time.time() - 10_000,))
+        with patch.object(bridge.tm, "stop_account_terminal") as stop, \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")):
+            bridge.funds_check_pass(now=time.time())
+            self._report_balance("123456", 250.0, margin_mode="netting")
+            bridge.funds_check_pass(now=time.time() + 60)
+            stop.assert_called_once()
+        self.assertEqual(self._asleep_flag("123456"), 1)
 
     def test_sleeping_accounts_receive_no_copies(self):
         self.register_mentor()

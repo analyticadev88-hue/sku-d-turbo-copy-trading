@@ -11,18 +11,17 @@ function serverPayConfig() {
   return {
     threshold: Number.isFinite(threshold) && threshold > 0 ? threshold : 30,
     pricePerStudent: Number.isFinite(pricePerStudent) && pricePerStudent > 0 ? pricePerStudent : 13,
-    whopUrl: process.env.WHOP_PAYMENT_URL ?? '',
   }
 }
 
 // Students are covered by the mentor's one-off server payment, not by their
 // own checkout. Every `threshold` newly approved (still unpaid) students the
-// admin app raises a Whop payment modal for that batch.
+// admin app raises a payment modal for that batch.
 export async function GET(request: Request) {
   const access = await requireAdmin(request)
   if ('error' in access) return access.error
 
-  const { threshold, pricePerStudent, whopUrl } = serverPayConfig()
+  const { threshold, pricePerStudent } = serverPayConfig()
 
   try {
     const unpaidCount = await prisma.user.count({
@@ -34,7 +33,6 @@ export async function GET(request: Request) {
         unpaidCount,
         threshold,
         pricePerStudent,
-        whopUrl,
         batchSize,
         totalDue: batchSize * pricePerStudent,
         showModal: unpaidCount >= threshold,
@@ -47,7 +45,7 @@ export async function GET(request: Request) {
 }
 
 // Marks the oldest `threshold` unpaid approved students as covered by the
-// mentor's Whop payment. Called from the modal once the batch is paid.
+// mentor's server payment. Called from the modal once the batch is paid.
 export async function POST(request: Request) {
   const access = await requireAdmin(request)
   if ('error' in access) return access.error

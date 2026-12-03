@@ -691,6 +691,7 @@ def reconcile_on_boot(force_refresh: bool = False) -> None:
         result = reconcile_missing_terminals()
     except RuntimeError as error:
         LOG.error("Terminal recovery skipped because running terminals could not be enumerated: %s", error)
+        _boot_launches_complete.set()
         return
     for account in result["results"]:
         if account["status"] == "failed":
@@ -703,6 +704,7 @@ def reconcile_on_boot(force_refresh: bool = False) -> None:
         result["in_progress"],
         result["failed"],
     )
+    _boot_launches_complete.set()
 
 
 def start_reconciliation_in_background(force_refresh: bool = False) -> threading.Thread:
@@ -1947,6 +1949,7 @@ def _run_batch(batch_size: int) -> None:
             "Batch: %d launched, %d already running, %d failed — all active terminals are running.",
             result["launch_requested"], result["already_running"], result["failed"],
         )
+        _boot_launches_complete.set()
 
 
 def _launch_single_login(login: str) -> None:
@@ -2006,6 +2009,9 @@ class BridgeServer(ThreadingHTTPServer):
 
 _zero_since: dict[str, float] = {}
 _last_woken_login: str | None = None
+# Set once the boot bring-up (batch Enter-walk or reconcile pass) has finished;
+# the funds rotation waits for it so checks never interleave with launches.
+_boot_launches_complete = threading.Event()
 
 
 def _pause_zero_balance_terminal(row: sqlite3.Row, now: float, reason: str) -> bool:
@@ -2023,12 +2029,14 @@ def _pause_zero_balance_terminal(row: sqlite3.Row, now: float, reason: str) -> b
 
 
 def patrol_zero_balances(now: float | None = None) -> None:
-    """Pause running student terminals that have reported a zero balance
-    continuously for ZERO_BALANCE_SLEEP_AFTER, freeing their RAM/CPU."""
+    """Pause running student terminals that cannot copy — netting-mode accounts
+    (immediately: a fresh heartbeat makes it definitive) and accounts that have
+    reported a zero balance continuously for ZERO_BALANCE_SLEEP_AFTER — freeing
+    their RAM/CPU until the funds rotation finds them ready."""
     now = time.time() if now is None else now
     with db_session() as db:
         rows = db.execute(
-            "SELECT a.login,a.folder_path,a.asleep,ts.balance,ts.last_seen FROM accounts a "
+            "SELECT a.login,a.folder_path,a.asleep,ts.balance,ts.last_seen,ts.margin_mode FROM accounts a "
             "LEFT JOIN terminal_status ts ON ts.login=a.login "
             "WHERE a.is_active=1 AND a.role='student'"
         ).fetchall()
@@ -2040,8 +2048,18 @@ def patrol_zero_balances(now: float | None = None) -> None:
         if row["asleep"]:
             continue
         fresh = row["last_seen"] is not None and now - row["last_seen"] < HEARTBEAT_STALE_SEC * 4
-        zero = (row["balance"] or 0) <= 0
-        if fresh and zero and row["login"] in running:
+        if not fresh or row["login"] not in running:
+            _zero_since.pop(row["login"], None)
+            continue
+        if (row["margin_mode"] or "") in {"netting", "exchange"}:
+            # The account mode cannot hold copied positions; parking it stops
+            # pointless order failures until the client switches to hedging.
+            _pause_zero_balance_terminal(
+                row, now,
+                f"account is in {row['margin_mode']} mode — copy trading requires hedging",
+            )
+            continue
+        if (row["balance"] or 0) <= 0:
             first_seen = _zero_since.setdefault(row["login"], now)
             if now - first_seen >= ZERO_BALANCE_SLEEP_AFTER:
                 _pause_zero_balance_terminal(
@@ -2060,7 +2078,7 @@ def funds_check_pass(now: float | None = None) -> None:
     now = time.time() if now is None else now
     with db_session() as db:
         rows = db.execute(
-            "SELECT a.*,ts.balance,ts.last_seen,ts.currency FROM accounts a "
+            "SELECT a.*,ts.balance,ts.last_seen,ts.currency,ts.margin_mode FROM accounts a "
             "LEFT JOIN terminal_status ts ON ts.login=a.login "
             "WHERE a.is_active=1 AND a.role='student' AND a.asleep=1"
         ).fetchall()
@@ -2072,15 +2090,18 @@ def funds_check_pass(now: float | None = None) -> None:
         row = next((r for r in rows if r["login"] == evaluated_login), None)
         if row:
             fresh = row["last_seen"] is not None and now - row["last_seen"] < ZERO_BALANCE_CHECK_INTERVAL * 2
-            if fresh and (row["balance"] or 0) > 0:
+            hedging = (row["margin_mode"] or "") == "hedging"
+            funded = (row["balance"] or 0) > 0
+            if fresh and hedging and funded:
                 with db_session() as db:
                     db.execute("UPDATE accounts SET asleep=0,updated_at=? WHERE login=?", (now, row["login"]))
-                LOG.info("Login %s now has funds (%.2f %s) — terminal stays up, copying resumed.",
+                LOG.info("Login %s is ready to copy (%.2f %s, hedging) — terminal stays up, copying resumed.",
                          row["login"], row["balance"], row["currency"] or "")
             else:
-                if not _pause_zero_balance_terminal(row, now, "still no funds"):
+                reason = "still no funds" if hedging else f"still {(row['margin_mode'] or 'unknown')} mode"
+                if not _pause_zero_balance_terminal(row, now, reason):
                     return
-                LOG.info("Login %s still has no funds — terminal paused again.", row["login"])
+                LOG.info("Login %s: %s — terminal paused again.", row["login"], reason)
 
     pool = [row for row in rows if row["login"] != evaluated_login]
     if pool:
@@ -2112,12 +2133,13 @@ def classify_zero_balance_sleepers() -> None:
     with db_session() as db:
         marked = db.execute(
             "UPDATE accounts SET asleep=1,updated_at=? WHERE is_active=1 AND asleep=0 AND role='student' "
-            "AND login IN (SELECT login FROM terminal_status WHERE balance_updated_at IS NOT NULL AND balance<=0) "
+            "AND (login IN (SELECT login FROM terminal_status WHERE balance_updated_at IS NOT NULL AND balance<=0) "
+            "OR login IN (SELECT login FROM terminal_status WHERE margin_mode IN ('netting','exchange'))) "
             f"{exclude_running}",
             (time.time(), *running),
         ).rowcount
     if marked:
-        LOG.info("Boot: %d account(s) last reported a zero balance — starting paused; "
+        LOG.info("Boot: %d account(s) last reported a zero balance or netting mode — starting paused; "
                  "the funds rotation will check them one by one.", marked)
 
 
@@ -2131,6 +2153,10 @@ def _zero_balance_patrol_loop() -> None:
 
 
 def _funds_check_loop() -> None:
+    # Wait for the boot bring-up (batches or reconcile) to finish first so
+    # funds checks never interleave with launches; never wait forever.
+    if not _boot_launches_complete.wait(timeout=3600):
+        LOG.info("Funds rotation starting — boot bring-up still unfinished after 60 minutes.")
     while True:
         time.sleep(ZERO_BALANCE_CHECK_INTERVAL)
         try:
@@ -2248,6 +2274,7 @@ def main() -> None:
     single_login = os.environ.get("SKUD_BOOT_SINGLE_LOGIN", "").strip()
     if single_mode:
         LOG.info("Single-launch mode: no terminals start automatically; type MT5 logins in this window.")
+        _boot_launches_complete.set()
         threading.Thread(target=_single_launch_loop, args=(single_login,), daemon=True).start()
     elif batch_size > 0:
         LOG.info("Batch bring-up enabled (%d per batch). First batch starts now; press Enter for the next.", batch_size)
@@ -2255,6 +2282,8 @@ def main() -> None:
     elif os.environ.get("SKUD_RECONCILE_ON_BOOT", "1") == "1":
         force_refresh = os.environ.get("SKUD_REFRESH_TERMINALS_ON_BOOT", "0") == "1"
         start_reconciliation_in_background(force_refresh=force_refresh)
+    else:
+        _boot_launches_complete.set()
     server.serve_forever()
 
 
