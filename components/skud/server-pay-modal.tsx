@@ -25,6 +25,10 @@ export function ServerPayModal() {
   const [verifying, setVerifying] = useState(false)
   const [verifyError, setVerifyError] = useState<string | null>(null)
 
+  // --- REMOVED: dismiss state & key (were only used by the "Remind me later" button) ---
+  // const DISMISS_KEY = 'server-pay-dismissed'
+  // const [dismissed, setDismissed] = useState(false)
+
   const load = useCallback(async () => {
     try {
       const { data } = await getBrowserSupabase().auth.getSession()
@@ -67,21 +71,23 @@ export function ServerPayModal() {
   }
 
   useEffect(() => {
-    setDismissed(sessionStorage.getItem(DISMISS_KEY) === '1')
+    // --- REMOVED: seeding dismissed state from sessionStorage ---
+    // setDismissed(sessionStorage.getItem(DISMISS_KEY) === '1')
     void load()
     const timer = setInterval(load, 30_000)
     return () => clearInterval(timer)
   }, [load])
 
-  if (!summary?.showModal || dismissed) return null
+  // --- REMOVED: dismissed check (was `if (!summary?.showModal || dismissed) return null`) ---
+  if (!summary?.showModal) return null
 
   const totalUsd = `$${summary.totalDue.toFixed(2)} USD`
 
   return (
-    <Dialog open onOpenChange={(open) => { if (!open) {
-      sessionStorage.setItem(DISMISS_KEY, '1')
-      setDismissed(true)
-    } }}>
+    // --- CHANGED: onOpenChange no longer writes to sessionStorage / sets dismissed.
+    // The dialog is non-dismissable (showCloseButton={false}); it closes on its own
+    // once the server reports showModal: false after a successful payment check.
+    <Dialog open onOpenChange={() => {}}>
       <DialogContent
         showCloseButton={false}
         className="top-auto bottom-0 left-0 right-0 max-h-[88dvh] w-full max-w-none translate-x-0 translate-y-0 overflow-y-auto rounded-t-2xl border-white/10 bg-[#111114] p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] text-white sm:top-1/2 sm:bottom-auto sm:left-1/2 sm:right-auto sm:max-w-md sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-xl sm:p-6"
