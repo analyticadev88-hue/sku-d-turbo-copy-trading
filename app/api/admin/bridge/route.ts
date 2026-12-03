@@ -60,6 +60,29 @@ export async function POST(request: Request) {
     return jsonError('Invalid assignment details.', 400)
   }
 
+  if (payload.action === 'launch' || payload.action === 'pause') {
+    const login = String(payload.login ?? '').trim()
+    if (!/^\d{4,20}$/.test(login)) {
+      return jsonError('Enter a valid MT5 login.', 400)
+    }
+    let response: Response
+    try {
+      response = await fetch(`${config.base}/v1/accounts/${encodeURIComponent(login)}/${payload.action}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${config.key}` },
+        cache: 'no-store',
+        signal: AbortSignal.timeout(20_000),
+      })
+    } catch {
+      return jsonError('Could not reach the MT5 bridge.', 502)
+    }
+    const body = await response.json().catch(() => null)
+    return Response.json(body ?? { error: 'Invalid response from the MT5 bridge.' }, {
+      status: response.status,
+      headers: { 'Cache-Control': 'no-store' },
+    })
+  }
+
   if (payload.action !== 'assign') {
     return jsonError('Unsupported bridge action.', 400)
   }

@@ -148,7 +148,7 @@ def running_logins(ttl: float = 10.0) -> set[str]:
             ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=45,
         )
     except (OSError, subprocess.SubprocessError) as error:
         raise RuntimeError(f"Could not inspect running MT5 terminals: {error}") from error

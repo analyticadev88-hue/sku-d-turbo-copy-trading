@@ -90,6 +90,8 @@ class BridgeTests(unittest.TestCase):
             db.execute("DELETE FROM accounts")
         bridge._zero_since.clear()
         bridge._last_woken_login = None
+        bridge._check_failures.clear()
+        bridge._next_check_at.clear()
 
     def test_database_schema_is_initialized_once_per_path(self):
         path = Path(self.temp_dir.name) / "initialized-once.sqlite3"
@@ -1387,6 +1389,16 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(launched, ["111111"])
         ensure.assert_called_once()
 
+    def test_launch_endpoint_wakes_a_sleeping_account(self):
+        self.provision(login="123456")
+        with bridge.db_session() as db:
+            db.execute("UPDATE accounts SET asleep=1 WHERE login='123456'")
+        with patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")):
+            status, body = self.request("/v1/accounts/123456/launch", "POST", BRIDGE_KEY)
+        self.assertEqual(status, 200, body)
+        self.assertTrue(json.loads(body)["launched"])
+        self.assertEqual(self._asleep_flag("123456"), 0)
+
     def test_pause_endpoint_stops_and_skips_future_bringups(self):
         self.provision(login="123456")
         self.assertEqual(self.request("/v1/accounts/123456/pause", "POST")[0], 401)
@@ -1402,6 +1414,42 @@ class BridgeTests(unittest.TestCase):
             result = bridge.reconcile_missing_terminals()
         self.assertEqual([item["login"] for item in result["results"]], [])
         ensure.assert_not_called()
+
+    def test_funds_check_backs_off_accounts_that_never_report(self):
+        self.provision(login="123456")
+        with bridge.db_session() as db:
+            db.execute("UPDATE accounts SET asleep=1,updated_at=? WHERE login='123456'",
+                       (time.time() - 10_000,))
+        with patch.object(bridge.tm, "stop_account_terminal", lambda folder, timeout_sec=15: None), \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure:
+            # Wake it; it never heartbeats, so the check fails and backs off.
+            bridge.funds_check_pass(now=time.time())
+            ensure.assert_called_once()
+            bridge.funds_check_pass(now=time.time() + bridge.ZERO_BALANCE_CHECK_INTERVAL + 5)
+            self.assertEqual(bridge._check_failures.get("123456"), 1)
+            self.assertGreater(bridge._next_check_at["123456"], time.time())
+            # Next pass: the same account is still backing off, so nothing launches.
+            bridge.funds_check_pass(now=time.time() + bridge.ZERO_BALANCE_CHECK_INTERVAL * 2 + 10)
+            ensure.assert_called_once()
+
+    def test_expire_stale_orders_globally_for_silent_logins(self):
+        self.provision(login="123456")
+        _, created_body = self.request("/v1/orders", "POST", BRIDGE_KEY,
+                                       {"login": "123456", "orders": [{
+                                           "symbol": "EURUSD", "order_type": "MARKET_BUY", "volume": 0.1,
+                                       }]},
+                                       {"Idempotency-Key": "global-expire-01"})
+        order_id = json.loads(created_body)["orders"][0]["id"]
+        # The terminal never polls; age the order past the TTL and sweep globally.
+        with bridge.db_session() as db:
+            db.execute("UPDATE orders SET created_at=? WHERE id=?",
+                       (time.time() - bridge.ORDER_TTL_SECONDS - 5, order_id))
+        bridge.expire_stale_orders()
+        status, body = self.request(f"/v1/orders/{order_id}", token=BRIDGE_KEY)
+        self.assertEqual(status, 200)
+        result = json.loads(body)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("expired", result["result_message"].lower())
 
     def test_delivery_summary_logged_once_all_copies_final(self):
         self.register_mentor()

@@ -1556,6 +1556,13 @@ class BridgeHandler(BaseHTTPRequestHandler):
             if not account["is_active"]:
                 return self._send(409, {"error": "Account is deactivated. Reconnect it from the app first."})
             ok, message = tm.ensure_terminal(dict(account))
+            if ok and account["asleep"]:
+                # An explicit launch is the operator waking this account.
+                with db_session() as db:
+                    db.execute("UPDATE accounts SET asleep=0,updated_at=? WHERE login=?", (time.time(), login))
+                _check_failures.pop(login, None)
+                _next_check_at.pop(login, None)
+                LOG.info("Login %s woken by operator launch — back in the copy fleet.", login)
             return self._send(200 if ok else 503, {"login": login, "launched": ok, "message": message})
         match = re.fullmatch(r"/v1/accounts/(\d{4,20})/deactivate", parsed.path)
         if match:
@@ -1968,6 +1975,8 @@ def _launch_single_login(login: str) -> None:
         # An explicit single-launch is the operator waking this account.
         with db_session() as db:
             db.execute("UPDATE accounts SET asleep=0,updated_at=? WHERE login=?", (time.time(), login))
+        _check_failures.pop(login, None)
+        _next_check_at.pop(login, None)
         LOG.info("Single launch for login %s: %s", login, message)
     else:
         LOG.error("Single launch for login %s failed: %s", login, message)
@@ -2009,6 +2018,8 @@ class BridgeServer(ThreadingHTTPServer):
 
 _zero_since: dict[str, float] = {}
 _last_woken_login: str | None = None
+_check_failures: dict[str, int] = {}
+_next_check_at: dict[str, float] = {}
 # Set once the boot bring-up (batch Enter-walk or reconcile pass) has finished;
 # the funds rotation waits for it so checks never interleave with launches.
 _boot_launches_complete = threading.Event()
@@ -2072,8 +2083,9 @@ def patrol_zero_balances(now: float | None = None) -> None:
 
 def funds_check_pass(now: float | None = None) -> None:
     """One step of the continuous one-by-one funds rotation over paused
-    accounts: judge the account woken last pass (funded stays up and resumes
-    copying, empty is paused again), then wake the next one in line."""
+    accounts: judge the account woken last pass (ready accounts resume copying,
+    the rest are paused again with a growing re-check backoff so accounts whose
+    terminals never report don't churn the server), then wake the next in line."""
     global _last_woken_login
     now = time.time() if now is None else now
     with db_session() as db:
@@ -2097,13 +2109,29 @@ def funds_check_pass(now: float | None = None) -> None:
                     db.execute("UPDATE accounts SET asleep=0,updated_at=? WHERE login=?", (now, row["login"]))
                 LOG.info("Login %s is ready to copy (%.2f %s, hedging) — terminal stays up, copying resumed.",
                          row["login"], row["balance"], row["currency"] or "")
+                _check_failures.pop(row["login"], None)
+                _next_check_at.pop(row["login"], None)
             else:
                 reason = "still no funds" if hedging else f"still {(row['margin_mode'] or 'unknown')} mode"
                 if not _pause_zero_balance_terminal(row, now, reason):
                     return
-                LOG.info("Login %s: %s — terminal paused again.", row["login"], reason)
+                failures = _check_failures.get(row["login"], 0) + 1
+                _check_failures[row["login"]] = failures
+                backoff = min(ZERO_BALANCE_CHECK_INTERVAL * (4 ** min(failures, 5)), 6 * 3600)
+                _next_check_at[row["login"]] = now + backoff
+                LOG.info("Login %s: %s — terminal paused again (next check in %.0f min).",
+                         row["login"], reason, backoff / 60)
+                if failures == 5:
+                    LOG.warning(
+                        "Login %s has failed %d funds checks — its terminal never reports. "
+                        "Check the client's MT5 login, password, and server.",
+                        row["login"], failures,
+                    )
 
-    pool = [row for row in rows if row["login"] != evaluated_login]
+    pool = [
+        row for row in rows
+        if row["login"] != evaluated_login and _next_check_at.get(row["login"], 0) <= now
+    ]
     if pool:
         candidate = min(pool, key=lambda r: r["updated_at"] or 0)
         try:
@@ -2118,6 +2146,35 @@ def funds_check_pass(now: float | None = None) -> None:
         else:
             LOG.warning("Funds check for paused login %s failed to launch: %s",
                         candidate["login"], message)
+
+
+def expire_stale_orders(now: float | None = None) -> None:
+    """Globally expire stale queued orders and orphaned claims. The per-poll
+    sweep in /v1/commands/next only covers terminals that poll; this catches
+    orders for terminals that never come back, so every mentor trade reaches a
+    final state and gets its delivery receipt."""
+    now = time.time() if now is None else now
+    with db_session() as db:
+        expired = db.execute(
+            "UPDATE orders SET status='failed',result_message=?,updated_at=? "
+            "WHERE status='queued' AND created_at<?",
+            (
+                f"Order expired: it waited more than {ORDER_TTL_SECONDS:.0f}s for the terminal, "
+                "so it was not executed as a stale trade.",
+                now, now - ORDER_TTL_SECONDS,
+            ),
+        ).rowcount
+        orphaned = db.execute(
+            "UPDATE orders SET status='failed',result_message=?,updated_at=? "
+            "WHERE status='claimed' AND updated_at<?",
+            (
+                "Terminal stopped before reporting a result; not retried to avoid a duplicate trade.",
+                now, now - CLAIM_TIMEOUT_SECONDS,
+            ),
+        ).rowcount
+    if expired or orphaned:
+        LOG.info("Order sweep: %d stale queued order(s) expired, %d orphaned claim(s) failed.",
+                 expired, orphaned)
 
 
 def classify_zero_balance_sleepers() -> None:
@@ -2207,6 +2264,7 @@ def _delivery_summary_loop() -> None:
     while True:
         time.sleep(60)
         try:
+            expire_stale_orders()
             summarize_deliveries()
         except Exception as error:  # never let the summary thread die
             LOG.error("Delivery summary failed: %s", error)

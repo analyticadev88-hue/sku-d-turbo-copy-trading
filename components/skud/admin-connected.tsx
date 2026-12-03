@@ -6,47 +6,23 @@ import { getBrowserSupabase } from '@/lib/supabase'
 
 type ConnectedAccount = {
   login: string
-  server: string
-  clientEmail: string | null
   state: string
   is_active: boolean
   terminal_running: boolean
   ea_connected: boolean
   balance: number | null
-  balance_updated_at: number | null
   currency: string
   last_seen: number | null
-  message: string
-  provisioningError: string | null
 }
 
 type AccountListResponse = { accounts?: ConnectedAccount[]; error?: string }
 
-const STATUS_LABELS: Record<string, string> = {
-  connected: 'Connected',
-  mode_unknown: 'Connected · mode unknown',
-  mode_unsupported: 'Unsupported account mode',
-  trading_disabled: 'Trading disabled',
-  server_mismatch: 'Server mismatch',
-  login_unverified: 'Login not verified',
-  disconnected: 'Disconnected',
-  starting: 'Starting MT5',
-  inactive: 'Inactive',
-  sleeping: 'Sleeping (no funds)',
-  provisioning_error: 'Provisioning failed',
-  not_registered: 'Bridge account missing',
-}
-
-function timestampLabel(timestamp: number | null) {
-  if (!timestamp || !Number.isFinite(timestamp)) return 'Not reported'
-  return new Date(timestamp * 1000).toLocaleString()
-}
-
-function statusTone(state: string) {
-  if (state === 'connected') return 'border-[#4bb543]/40 text-[#4bb543]'
-  if (state === 'starting' || state === 'mode_unknown') return 'border-amber-400/40 text-amber-300'
-  if (state === 'inactive' || state === 'sleeping') return 'border-white/20 text-white/45'
-  return 'border-primary/40 text-primary'
+function heartbeatAge(timestamp: number | null) {
+  if (!timestamp || !Number.isFinite(timestamp)) return 'Never'
+  const ageSeconds = Math.max(0, Math.floor(Date.now() / 1000 - timestamp))
+  if (ageSeconds < 60) return `${ageSeconds}s ago`
+  if (ageSeconds < 3600) return `${Math.floor(ageSeconds / 60)}m ago`
+  return `${Math.floor(ageSeconds / 3600)}h ago`
 }
 
 export function AdminConnected() {
@@ -57,6 +33,7 @@ export function AdminConnected() {
   const [sweepBusy, setSweepBusy] = useState(false)
   const [sweepMessage, setSweepMessage] = useState<{ text: string; error: boolean } | null>(null)
   const [query, setQuery] = useState('')
+  const [rowActions, setRowActions] = useState<Record<string, { busy: 'launch' | 'pause' | null; message: string | null; error: boolean }>>({})
   const inFlight = useRef(false)
 
   const load = useCallback(async (quiet = false) => {
@@ -132,22 +109,53 @@ export function AdminConnected() {
     }
   }
 
-  const activeCount = accounts?.filter((account) => account.is_active).length ?? 0
-  const runningCount = accounts?.filter((account) =>
-    account.is_active && account.terminal_running,
-  ).length ?? 0
+  async function accountAction(login: string, action: 'launch' | 'pause') {
+    setRowActions((current) => ({
+      ...current,
+      [login]: { busy: action, message: null, error: false },
+    }))
+    try {
+      const { data: sessionData } = await getBrowserSupabase().auth.getSession()
+      const accessToken = sessionData.session?.access_token
+      if (!accessToken) throw new Error('Sign in to continue.')
+      const response = await fetch('/api/admin/bridge', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-supabase-access-token': accessToken,
+        },
+        body: JSON.stringify({ action, login }),
+      })
+      const result = await response.json() as { message?: string; error?: string }
+      if (!response.ok) throw new Error(result.error ?? result.message ?? 'The request failed.')
+      const message = action === 'launch'
+        ? 'Terminal starting — the EA reports its balance within ~2 minutes, then it trades or parks itself.'
+        : 'Paused — skipped by bring-ups; the funds rotation re-checks it automatically.'
+      setRowActions((current) => ({
+        ...current,
+        [login]: { busy: null, message, error: false },
+      }))
+      window.setTimeout(() => void load(true), 4000)
+    } catch (error) {
+      setRowActions((current) => ({
+        ...current,
+        [login]: { busy: null, message: error instanceof Error ? error.message : 'The request failed.', error: true },
+      }))
+    }
+  }
+
+  const totalCount = accounts?.length ?? 0
   const connectedCount = accounts?.filter((account) =>
     account.is_active && account.ea_connected,
   ).length ?? 0
-  const attentionCount = accounts?.filter((account) =>
-    account.is_active && account.state !== 'connected' && account.state !== 'sleeping',
+  const fundedCount = accounts?.filter((account) =>
+    account.is_active && (account.balance ?? 0) > 0,
   ).length ?? 0
+  const pausedCount = accounts?.filter((account) => account.state === 'sleeping').length ?? 0
 
-  const trimmedQuery = query.trim().toLowerCase()
+  const trimmedQuery = query.trim()
   const visibleAccounts = accounts?.filter((account) =>
-    !trimmedQuery ||
-    account.login.includes(trimmedQuery) ||
-    (account.clientEmail ?? '').toLowerCase().includes(trimmedQuery),
+    !trimmedQuery || account.login.includes(trimmedQuery),
   )
 
   return (
@@ -159,7 +167,7 @@ export function AdminConnected() {
           </p>
           <h1 className="mt-2 text-xl font-extrabold tracking-normal">Connected</h1>
           <p className="mt-1 text-sm text-white/55">
-            Monitor client MT5 logins, latest confirmed balances, and connection problems.
+            Every client MT5 login with its live balance and heartbeat.
           </p>
         </div>
         <div className="flex shrink-0 flex-col items-end gap-2 sm:flex-row">
@@ -195,25 +203,25 @@ export function AdminConnected() {
       {accounts && (
         <>
           <div className="mt-5 grid grid-cols-2 gap-2 sm:grid-cols-4 sm:gap-3">
-            <div className="rounded-xl border border-white/15 bg-[#111114] p-3 text-center">
-              <p className="text-xl font-extrabold text-white">{activeCount}</p>
-              <p className="mt-1 text-[9px] font-extrabold uppercase tracking-[0.12em] text-white/45">Active</p>
-            </div>
-            <div className="rounded-xl border border-white/15 bg-[#111114] p-3 text-center">
-              <p className="text-xl font-extrabold text-white">{runningCount}</p>
-              <p className="mt-1 text-[9px] font-extrabold uppercase tracking-[0.12em] text-white/45">MT5 process running</p>
+            <div className="rounded-xl border border-[#4bb543]/35 bg-[#111114] p-3 text-center">
+              <p className="text-xl font-extrabold text-[#4bb543]">{connectedCount} / {totalCount}</p>
+              <p className="mt-1 text-[9px] font-extrabold uppercase tracking-[0.12em] text-white/45">Connected</p>
             </div>
             <div className="rounded-xl border border-[#4bb543]/35 bg-[#111114] p-3 text-center">
-              <p className="text-xl font-extrabold text-[#4bb543]">{connectedCount}</p>
-              <p className="mt-1 text-[9px] font-extrabold uppercase tracking-[0.12em] text-white/45">EA / broker connected</p>
+              <p className="text-xl font-extrabold text-[#4bb543]">{fundedCount}</p>
+              <p className="mt-1 text-[9px] font-extrabold uppercase tracking-[0.12em] text-white/45">Have funds</p>
             </div>
-            <div className="rounded-xl border border-primary/35 bg-[#111114] p-3 text-center">
-              <p className="text-xl font-extrabold text-primary">{attentionCount}</p>
-              <p className="mt-1 text-[9px] font-extrabold uppercase tracking-[0.12em] text-white/45">Needs attention</p>
+            <div className="rounded-xl border border-white/15 bg-[#111114] p-3 text-center">
+              <p className="text-xl font-extrabold text-white">{pausedCount}</p>
+              <p className="mt-1 text-[9px] font-extrabold uppercase tracking-[0.12em] text-white/45">Paused</p>
+            </div>
+            <div className="rounded-xl border border-white/15 bg-[#111114] p-3 text-center">
+              <p className="text-xl font-extrabold text-white">{totalCount}</p>
+              <p className="mt-1 text-[9px] font-extrabold uppercase tracking-[0.12em] text-white/45">Total accounts</p>
             </div>
           </div>
           <p className="mt-2 text-[10px] leading-relaxed text-white/40">
-            A running MT5 process is not proof of broker login. Attention includes disconnected accounts and connected accounts whose trading readiness cannot be confirmed.
+            Connected accounts with funds receive every trade.
           </p>
         </>
       )}
@@ -251,7 +259,7 @@ export function AdminConnected() {
             type="search"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="Search by MT5 login or client email"
+            placeholder="Search by MT5 login"
             aria-label="Search client terminals by MT5 login"
             className="min-h-11 w-full rounded-md border border-white/15 bg-[#111114] pl-9 pr-3 text-sm text-white outline-none placeholder:text-white/35 focus-visible:border-primary focus-visible:ring-3 focus-visible:ring-ring/50"
           />
@@ -265,57 +273,61 @@ export function AdminConnected() {
           </div>
         )}
         {visibleAccounts?.map((account) => {
-          const label = STATUS_LABELS[account.state] ?? 'Status unavailable'
           const balance = typeof account.balance === 'number' && Number.isFinite(account.balance)
             ? `${account.balance.toFixed(2)} ${account.currency}`.trim()
-            : 'Not reported yet'
+            : 'Not reported'
           return (
             <article key={account.login} className="rounded-xl border border-white/15 bg-[#111114] p-4">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-bold text-white">
-                    {account.clientEmail ?? 'Client not linked'}
-                  </p>
-                  <p className="mt-1 font-mono text-xs text-white/60">
-                    {account.login} · {account.server}
-                  </p>
-                </div>
-                <span className={`rounded-full border px-2.5 py-1 text-[9px] font-extrabold uppercase tracking-[0.1em] ${statusTone(account.state)}`}>
-                  {label}
-                </span>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="font-mono text-base font-extrabold text-white">{account.login}</p>
+                {account.state === 'sleeping' && (
+                  <span className="rounded-full border border-white/20 px-2.5 py-1 text-[9px] font-extrabold uppercase tracking-[0.1em] text-white/45">
+                    Paused
+                  </span>
+                )}
               </div>
-              {!account.clientEmail && (
-                <p className="mt-2 text-[11px] text-amber-300/80">
-                  Existing bridge account; client ownership was not recorded when it was first connected.
-                </p>
-              )}
-              <div className="mt-3 grid gap-2 text-xs sm:grid-cols-2">
+              <div className="mt-3 grid grid-cols-3 gap-2 text-xs">
                 <p className={account.terminal_running ? 'text-[#4bb543]' : 'text-amber-300'}>
-                  <span className="text-white/40">Windows MT5 process: </span>
-                  {account.terminal_running ? 'Running' : 'Not detected'}
+                  <span className="block text-[9px] font-extrabold uppercase tracking-[0.1em] text-white/40">MT5</span>
+                  {account.terminal_running ? 'Running' : 'Not running'}
                 </p>
-                <p className={account.ea_connected ? 'text-[#4bb543]' : 'text-white/50'}>
-                  <span className="text-white/40">EA / broker: </span>
-                  {account.ea_connected ? 'Connected' : 'Not confirmed'}
+                <p className={(account.balance ?? 0) > 0 ? 'text-white' : 'text-white/50'}>
+                  <span className="block text-[9px] font-extrabold uppercase tracking-[0.1em] text-white/40">Balance</span>
+                  {balance}
                 </p>
-                <p className="text-white/75">
-                  <span className="text-white/40">Balance: </span>{balance}
+                <p className={account.ea_connected ? 'text-white' : 'text-white/50'}>
+                  <span className="block text-[9px] font-extrabold uppercase tracking-[0.1em] text-white/40">Last heartbeat</span>
+                  {heartbeatAge(account.last_seen)}
                 </p>
-                <p className="text-white/50">
-                  Balance updated: {timestampLabel(account.balance_updated_at)}
-                </p>
-                <p className="text-white/50">
-                  Last heartbeat: {timestampLabel(account.last_seen)}
-                </p>
-                {account.message && (
-                  <p className="text-white/65 sm:col-span-2">{account.message}</p>
-                )}
-                {account.provisioningError && account.state === 'starting' && (
-                  <p className="text-primary sm:col-span-2">
-                    Provisioning error: {account.provisioningError}
-                  </p>
-                )}
               </div>
+              {account.is_active && (
+                <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-white/10 pt-3">
+                  {account.state === 'sleeping' ? (
+                    <button
+                      type="button"
+                      onClick={() => void accountAction(account.login, 'launch')}
+                      disabled={rowActions[account.login]?.busy != null}
+                      className="inline-flex min-h-9 items-center rounded-sm bg-primary px-3 text-[9px] font-extrabold uppercase tracking-[0.08em] text-white transition-colors hover:bg-primary/85 disabled:cursor-wait disabled:opacity-50"
+                    >
+                      {rowActions[account.login]?.busy === 'launch' ? 'Starting…' : 'Wake & recheck funds'}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void accountAction(account.login, 'pause')}
+                      disabled={rowActions[account.login]?.busy != null}
+                      className="inline-flex min-h-9 items-center rounded-sm border border-white/15 px-3 text-[9px] font-extrabold uppercase tracking-[0.08em] text-white/70 transition-colors hover:border-primary/50 hover:text-white disabled:cursor-wait disabled:opacity-50"
+                    >
+                      {rowActions[account.login]?.busy === 'pause' ? 'Pausing…' : 'Pause terminal'}
+                    </button>
+                  )}
+                  {rowActions[account.login]?.message && (
+                    <p role="status" className={`text-[11px] leading-relaxed ${rowActions[account.login]?.error ? 'text-primary' : 'text-[#4bb543]'}`}>
+                      {rowActions[account.login]?.message}
+                    </p>
+                  )}
+                </div>
+              )}
             </article>
           )
         })}
