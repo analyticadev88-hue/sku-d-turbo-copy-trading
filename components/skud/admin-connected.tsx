@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { RefreshCw, UserX } from 'lucide-react'
+import { RefreshCw, Search, UserX } from 'lucide-react'
 import { getBrowserSupabase } from '@/lib/supabase'
 
 type ConnectedAccount = {
@@ -56,6 +56,7 @@ export function AdminConnected() {
   const [lastLoadedAt, setLastLoadedAt] = useState<number | null>(null)
   const [sweepBusy, setSweepBusy] = useState(false)
   const [sweepMessage, setSweepMessage] = useState<{ text: string; error: boolean } | null>(null)
+  const [query, setQuery] = useState('')
   const inFlight = useRef(false)
 
   const load = useCallback(async (quiet = false) => {
@@ -141,6 +142,13 @@ export function AdminConnected() {
   const attentionCount = accounts?.filter((account) =>
     account.is_active && account.state !== 'connected' && account.state !== 'sleeping',
   ).length ?? 0
+
+  const trimmedQuery = query.trim().toLowerCase()
+  const visibleAccounts = accounts?.filter((account) =>
+    !trimmedQuery ||
+    account.login.includes(trimmedQuery) ||
+    (account.clientEmail ?? '').toLowerCase().includes(trimmedQuery),
+  )
 
   return (
     <section className="mx-auto max-w-3xl">
@@ -236,8 +244,27 @@ export function AdminConnected() {
         </div>
       )}
 
+      {accounts && accounts.length > 0 && (
+        <div className="relative mt-5">
+          <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-white/40" aria-hidden="true" />
+          <input
+            type="search"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="Search by MT5 login or client email"
+            aria-label="Search client terminals by MT5 login"
+            className="min-h-11 w-full rounded-md border border-white/15 bg-[#111114] pl-9 pr-3 text-sm text-white outline-none placeholder:text-white/35 focus-visible:border-primary focus-visible:ring-3 focus-visible:ring-ring/50"
+          />
+        </div>
+      )}
+
       <div className="mt-4 flex flex-col gap-3">
-        {accounts?.map((account) => {
+        {accounts && accounts.length > 0 && visibleAccounts?.length === 0 && (
+          <div className="rounded-xl border border-white/15 bg-[#111114] p-5 text-sm text-white/55">
+            No client terminals match "{query.trim()}".
+          </div>
+        )}
+        {visibleAccounts?.map((account) => {
           const label = STATUS_LABELS[account.state] ?? 'Status unavailable'
           const balance = typeof account.balance === 'number' && Number.isFinite(account.balance)
             ? `${account.balance.toFixed(2)} ${account.currency}`.trim()
