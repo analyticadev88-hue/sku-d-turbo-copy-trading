@@ -13,6 +13,7 @@ type ConnectedAccount = {
   balance: number | null
   currency: string
   last_seen: number | null
+  message?: string
 }
 
 type AccountListResponse = { accounts?: ConnectedAccount[]; error?: string }
@@ -264,7 +265,7 @@ export function AdminConnected() {
             </div>
           </div>
           <p className="mt-2 text-[10px] leading-relaxed text-white/40">
-            {totalCount} active MT5 accounts. Connected accounts with funds receive every trade; "Not reporting" means the terminal runs but never checks in — usually a wrong MT5 password.
+            {totalCount} active MT5 accounts. Connected accounts with funds receive every trade; "Not reporting" means the terminal runs but its EA never checks in — restart it, and if it stays dark, check that slot's MQL5 logs.
           </p>
         </>
       )}
@@ -328,6 +329,11 @@ export function AdminConnected() {
                     Paused
                   </span>
                 )}
+                {account.state === 'login_unverified' && (
+                  <span className="rounded-full border border-primary/40 px-2.5 py-1 text-[9px] font-extrabold uppercase tracking-[0.1em] text-primary">
+                    Login not confirmed
+                  </span>
+                )}
               </div>
               <div className="mt-3 grid grid-cols-3 gap-2 text-xs">
                 <p className={account.terminal_running ? 'text-[#4bb543]' : 'text-amber-300'}>
@@ -343,6 +349,9 @@ export function AdminConnected() {
                   {heartbeatAge(account.last_seen)}
                 </p>
               </div>
+              {account.state === 'login_unverified' && account.message && (
+                <p className="mt-2 text-[10px] leading-relaxed text-primary/90">{account.message}</p>
+              )}
               {account.is_active && (
                 <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-white/10 pt-3">
                   {account.state === 'sleeping' ? (

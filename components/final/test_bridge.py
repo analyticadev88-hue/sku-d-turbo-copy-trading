@@ -1614,6 +1614,28 @@ class BridgeTests(unittest.TestCase):
             ).fetchall()}
         self.assertEqual(rows, {"111111"})
 
+    def test_mentor_event_skips_accounts_never_authorized_by_the_broker(self):
+        self.register_mentor()
+        self.provision(login="111111", mentor_id="mentor-skud-01")
+        self.provision(login="222222", mentor_id="mentor-skud-01")
+        self._report_balance("111111", 100.0)
+        # 222222's EA checks in, but the broker has never authorized the login.
+        status, _ = self.request("/v1/terminal/status", "POST", "test-ea-token",
+                                 {"login": "222222", "connected": False,
+                                  "message": "authorization failed",
+                                  "server": "DerivSVG-Server-02"})
+        self.assertEqual(status, 200)
+        status, body = self.mentor_event(event_id="8800000004", position_id="8800000004")
+        self.assertEqual(status, 202, body)
+        result = json.loads(body)
+        self.assertEqual(result["queued"], 1)
+        self.assertEqual(result["skipped_unauthorized"], 1)
+        with bridge.db_session() as db:
+            rows = {row["login"] for row in db.execute(
+                "SELECT login FROM orders WHERE source_event_id='8800000004'"
+            ).fetchall()}
+        self.assertEqual(rows, {"111111"})
+
     def test_mentor_event_queues_accounts_dark_less_than_the_skip_threshold(self):
         self.register_mentor()
         self.provision(login="111111", mentor_id="mentor-skud-01")

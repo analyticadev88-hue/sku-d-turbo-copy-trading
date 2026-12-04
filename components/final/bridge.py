@@ -1497,9 +1497,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 skipped_unsupported_mode = 0
                 skipped_unavailable_symbol = 0
                 skipped_dark = 0
+                skipped_unauthorized = 0
                 if event["event_type"] == "open":
                     followers = db.execute(
-                        "SELECT a.login,a.volume_multiplier,a.updated_at,ts.margin_mode,ts.last_seen FROM accounts a "
+                        "SELECT a.login,a.volume_multiplier,a.updated_at,ts.margin_mode,ts.last_seen,"
+                        "ts.connected,ts.ever_connected FROM accounts a "
                         "LEFT JOIN terminal_status ts ON ts.login=a.login "
                         "WHERE a.mentor_id=? AND a.is_active=1 AND a.asleep=0 AND a.login!=?",
                         (event["mentor_id"], event["login"]),
@@ -1520,6 +1522,15 @@ class BridgeHandler(BaseHTTPRequestHandler):
                             is_dark = now - (follower["updated_at"] or 0) >= FANOUT_DARK_SKIP_SECONDS
                         if is_dark:
                             skipped_dark += 1
+                            continue
+                        # An account whose EA checks in but has never once been
+                        # authorized by the broker (wrong login or server) can
+                        # never fill — skip it until a real broker connection
+                        # flips ever_connected, exactly like a dark account.
+                        if (follower["connected"] is not None
+                                and not follower["connected"]
+                                and not follower["ever_connected"]):
+                            skipped_unauthorized += 1
                             continue
                         # A live account that reports prices but not this symbol
                         # can never fill the order — fail it fast with a readable
@@ -1569,6 +1580,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         mentor["mentor_name"], event["side"], event["symbol"], event["volume"],
                         event["position_id"], queued, connected,
                         f", {skipped_dark} dark skipped" if skipped_dark else "",
+                        f", {skipped_unauthorized} unauthorized skipped" if skipped_unauthorized else "",
                         f", {skipped_unavailable_symbol} symbol skipped" if skipped_unavailable_symbol else "",
                     )
                 else:
@@ -1596,6 +1608,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 "skipped_unsupported_mode": skipped_unsupported_mode if event["event_type"] == "open" else 0,
                 "skipped_unavailable_symbol": skipped_unavailable_symbol if event["event_type"] == "open" else 0,
                 "skipped_dark": skipped_dark if event["event_type"] == "open" else 0,
+                "skipped_unauthorized": skipped_unauthorized if event["event_type"] == "open" else 0,
             })
         if parsed.path == "/v1/accounts":
             if not client_authed(self.headers.get("Authorization", "")):
@@ -1766,6 +1779,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     "UPDATE accounts SET is_active=0,updated_at=? WHERE login=?",
                     (time.time(), match.group(1)),
                 )
+            LOG.info("Login %s deactivated by the client — terminal stopped, excluded from the copy fleet.",
+                     match.group(1))
             return self._send(200, {"status": "deactivated", "login": match.group(1), "terminal_stopped": True})
         match = re.fullmatch(r"/v1/accounts/(\d{4,20})/pause", parsed.path)
         if match:
@@ -2488,7 +2503,7 @@ def _restart_dark_worker() -> None:
 
 # The bridge periodically restarts terminals that stopped reporting (wedged
 # EAs), one at a time with the normal stagger. 0 disables the schedule.
-RESTART_DARK_INTERVAL = float(os.environ.get("SKUD_RESTART_DARK_INTERVAL", "21600"))
+RESTART_DARK_INTERVAL = float(os.environ.get("SKUD_RESTART_DARK_INTERVAL", "7200"))
 
 
 def _trigger_restart_dark() -> bool:
