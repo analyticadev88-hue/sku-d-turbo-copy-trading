@@ -169,10 +169,11 @@ export function AdminApp() {
               type="button"
               onClick={() => setTab(id)}
               aria-current={tab === id ? 'page' : undefined}
-              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-2.5 text-[10px] font-extrabold uppercase tracking-[0.1em] transition-all sm:gap-2 sm:px-5 sm:text-[11px] sm:tracking-[0.14em] ${tab === id ? 'bg-primary text-white' : 'text-white/55 hover:text-white'}`}
+              aria-label={label}
+              className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-2.5 text-[10px] font-extrabold uppercase tracking-[0.1em] transition-all sm:gap-2 sm:px-4 sm:text-[11px] sm:tracking-[0.14em] ${tab === id ? 'bg-primary text-white' : 'text-white/55 hover:text-white'}`}
             >
               <Icon className="size-4" aria-hidden="true" />
-              {label}
+              {tab === id && <span>{label}</span>}
             </button>
           ))}
         </div>
