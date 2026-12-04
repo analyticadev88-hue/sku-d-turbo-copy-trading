@@ -1144,6 +1144,65 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 for row in rows
             ]
             return self._send(200, {"prices": prices, "now": now})
+        if parsed.path == "/v1/trade-log":
+            if not client_authed(self.headers.get("Authorization", "")):
+                return self._send(401, {"error": "Unauthorized"})
+            params = parse_qs(parsed.query)
+            login = params.get("login", [""])[0].strip()
+            try:
+                limit = int(params.get("limit", ["10"])[0])
+            except ValueError:
+                limit = 10
+            limit = max(1, min(limit, 200))
+            with db_session() as db:
+                if login:
+                    if not LOGIN_RE.fullmatch(login):
+                        return self._send(400, {"error": "login must be 4-20 digits."})
+                    rows = db.execute(
+                        "SELECT symbol,order_type,volume,status,ticket,"
+                        "COALESCE(result_message,'') AS result_message,created_at,source_position_id "
+                        "FROM orders WHERE login=? AND mentor_id!='' "
+                        "ORDER BY created_at DESC LIMIT ?",
+                        (login, limit),
+                    ).fetchall()
+                    terminal = db.execute(
+                        "SELECT connected,last_seen,balance,currency,margin_mode "
+                        "FROM terminal_status WHERE login=?",
+                        (login,),
+                    ).fetchone()
+                    return self._send(200, {
+                        "login": login,
+                        "orders": [dict(row) for row in rows],
+                        "terminal": dict(terminal) if terminal else None,
+                    })
+                trades = db.execute(
+                    "SELECT mentor_id,source_position_id,symbol,order_type,volume,"
+                    "MIN(created_at) AS created_at FROM orders "
+                    "WHERE mentor_id!='' AND source_position_id!='' "
+                    "GROUP BY mentor_id,source_position_id ORDER BY created_at DESC LIMIT ?",
+                    (min(limit, 25),),
+                ).fetchall()
+                result = []
+                for trade in trades:
+                    rows = db.execute(
+                        "SELECT login,status,ticket,COALESCE(result_message,'') AS result_message "
+                        "FROM orders WHERE mentor_id=? AND source_position_id=? "
+                        "ORDER BY status,login",
+                        (trade["mentor_id"], trade["source_position_id"]),
+                    ).fetchall()
+                    counts: dict[str, int] = {}
+                    for row in rows:
+                        counts[row["status"]] = counts.get(row["status"], 0) + 1
+                    result.append({
+                        "source_position_id": trade["source_position_id"],
+                        "symbol": trade["symbol"],
+                        "order_type": trade["order_type"],
+                        "volume": trade["volume"],
+                        "created_at": trade["created_at"],
+                        "counts": counts,
+                        "accounts": [dict(row) for row in rows],
+                    })
+                return self._send(200, {"trades": result})
         match = re.fullmatch(r"/v1/orders/([0-9a-f-]+)", parsed.path)
         if match:
             if not client_authed(self.headers.get("Authorization", "")):
@@ -1378,6 +1437,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 )
                 queued = 0
                 skipped_unsupported_mode = 0
+                skipped_unavailable_symbol = 0
                 if event["event_type"] == "open":
                     followers = db.execute(
                         "SELECT a.login,a.volume_multiplier,ts.margin_mode,ts.last_seen FROM accounts a "
@@ -1388,6 +1448,30 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     for follower in followers:
                         if follower["margin_mode"] in {"netting", "exchange"}:
                             skipped_unsupported_mode += 1
+                            continue
+                        # A live account that reports prices but not this symbol
+                        # can never fill the order — fail it fast with a readable
+                        # reason instead of a broker round-trip rejection.
+                        live_prices = db.execute(
+                            "SELECT 1 FROM prices WHERE login=? AND updated_at>? LIMIT 1",
+                            (follower["login"], now - 3600),
+                        ).fetchone()
+                        if live_prices and not db.execute(
+                            "SELECT 1 FROM prices WHERE login=? AND symbol=? LIMIT 1",
+                            (follower["login"], event["symbol"]),
+                        ).fetchone():
+                            skipped_unavailable_symbol += 1
+                            db.execute(
+                                "INSERT INTO orders(id,login,symbol,order_type,volume,entry_price,tp_enabled,tp_distance,"
+                                "sl_enabled,sl_distance,status,result_message,mentor_id,mentor_name,source_event_id,source_position_id,created_at,updated_at) "
+                                "VALUES(?,?,?,?,?,0,?,?,?,?,'failed',?,?,?,?,?,?,?)",
+                                (str(uuid4()), follower["login"], event["symbol"],
+                                 "MARKET_BUY" if event["side"] == "buy" else "MARKET_SELL", event["volume"],
+                                 int(event.get("tp_enabled", False)), float(event.get("tp_distance", 0)),
+                                 int(event.get("sl_enabled", False)), float(event.get("sl_distance", 0)),
+                                 f"Symbol {event['symbol']} is not available on this account.",
+                                 event["mentor_id"], mentor["mentor_name"], event["event_id"], event["position_id"], now, now),
+                            )
                             continue
                         volume = scale_follower_volume(db, follower, event["symbol"], event["volume"])
                         db.execute(
@@ -1436,6 +1520,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 "duplicate": False,
                 "queued": queued,
                 "skipped_unsupported_mode": skipped_unsupported_mode if event["event_type"] == "open" else 0,
+                "skipped_unavailable_symbol": skipped_unavailable_symbol if event["event_type"] == "open" else 0,
             })
         if parsed.path == "/v1/accounts":
             if not client_authed(self.headers.get("Authorization", "")):

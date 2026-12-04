@@ -256,7 +256,9 @@ bool ExecuteOrder(const string symbol, const string order_type, const double req
    ResetLastError();
    if(!OrderSend(request, result))
    {
-      message = "OrderSend failed, error " + IntegerToString(GetLastError());
+      message = "OrderSend failed, error " + IntegerToString(GetLastError()) +
+                ", retcode " + IntegerToString((int)result.retcode) +
+                (StringLen(result.comment) > 0 ? " (" + result.comment + ")" : "");
       return false;
    }
    if(result.retcode != TRADE_RETCODE_DONE && result.retcode != TRADE_RETCODE_PLACED && result.retcode != TRADE_RETCODE_DONE_PARTIAL)
@@ -411,7 +413,9 @@ bool RemoveOnePending(const ulong order_ticket, string &message)
    ResetLastError();
    if(!OrderSend(request, result))
    {
-      message = "OrderSend failed, error " + IntegerToString(GetLastError());
+      message = "OrderSend failed, error " + IntegerToString(GetLastError()) +
+                ", retcode " + IntegerToString((int)result.retcode) +
+                (StringLen(result.comment) > 0 ? " (" + result.comment + ")" : "");
       return false;
    }
    if(result.retcode != TRADE_RETCODE_DONE)
@@ -489,7 +493,9 @@ bool CloseOnePosition(const ulong pos_ticket, string &message)
    ResetLastError();
    if(!OrderSend(request, result))
    {
-      message = "OrderSend failed, error " + IntegerToString(GetLastError());
+      message = "OrderSend failed, error " + IntegerToString(GetLastError()) +
+                ", retcode " + IntegerToString((int)result.retcode) +
+                (StringLen(result.comment) > 0 ? " (" + result.comment + ")" : "");
       return false;
    }
    if(result.retcode != TRADE_RETCODE_DONE && result.retcode != TRADE_RETCODE_DONE_PARTIAL)

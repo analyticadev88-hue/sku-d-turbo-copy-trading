@@ -117,12 +117,12 @@ class BridgeTests(unittest.TestCase):
             "login": "987654", "server": "OtherBroker-Demo",
         })
 
-    def mentor_event(self, event_id="123456789", event_type="open"):
+    def mentor_event(self, event_id="123456789", event_type="open", symbol="EURUSD", position_id="123456789"):
         return self.request("/v1/mentor/events", "POST", BRIDGE_KEY, {
             "mentor_id": "mentor-skud-01", "mentor_name": "SkudTurbo",
             "login": "987654", "server": "OtherBroker-Demo",
-            "event_id": event_id, "position_id": "123456789",
-            "event_type": event_type, "symbol": "EURUSD", "side": "buy", "volume": 0.1,
+            "event_id": event_id, "position_id": position_id,
+            "event_type": event_type, "symbol": symbol, "side": "buy", "volume": 0.1,
         })
 
     def test_auth_required_and_batch_multiplicity_preserved(self):
@@ -1464,6 +1464,66 @@ class BridgeTests(unittest.TestCase):
         result = json.loads(body)
         self.assertEqual(result["status"], "failed")
         self.assertIn("expired", result["result_message"].lower())
+
+    def test_mentor_event_fails_fast_for_symbol_unavailable_accounts(self):
+        self.register_mentor()
+        self.provision(login="111111", mentor_id="mentor-skud-01")
+        self.provision(login="222222", mentor_id="mentor-skud-01")
+        # 111111 is live and reports prices, but not for EURUSD.
+        self.assertEqual(self.request("/v1/prices", "POST", "test-ea-token",
+                                      {"login": "111111", "ticks": [{"symbol": "Boom 1000 Index",
+                                                                     "bid": 100.0, "ask": 100.5}]})[0], 200)
+        # 222222 has never reported prices: benefit of the doubt, order queued.
+        status, body = self.mentor_event(event_id="8800000001", position_id="8800000001")
+        self.assertEqual(status, 202, body)
+        result = json.loads(body)
+        self.assertEqual(result["queued"], 1)
+        self.assertEqual(result["skipped_unavailable_symbol"], 1)
+        with bridge.db_session() as db:
+            rows = {row["login"]: dict(row) for row in db.execute(
+                "SELECT login,status,result_message FROM orders WHERE source_event_id='8800000001'"
+            ).fetchall()}
+        self.assertEqual(rows["111111"]["status"], "failed")
+        self.assertIn("not available", rows["111111"]["result_message"])
+        self.assertEqual(rows["222222"]["status"], "queued")
+
+    def test_trade_log_returns_trades_and_per_account_history(self):
+        self.register_mentor()
+        self.provision(login="111111", mentor_id="mentor-skud-01")
+        self.provision(login="222222", mentor_id="mentor-skud-01")
+        self.assertEqual(self.mentor_event()[0], 202)
+        # 111111 takes the trade; 222222 is rejected by its EA.
+        for login, result in (("111111", "placed"), ("222222", "rejected")):
+            status, command = self.request(f"/v1/commands/next?login={login}", token="test-ea-token")
+            self.assertEqual(status, 200)
+            order_id = command.decode().split("|")[0]
+            self.assertEqual(self.request(
+                f"/v1/commands/{order_id}/result", "POST", "test-ea-token",
+                {"status": result,
+                 "ticket": "555" if result == "placed" else "",
+                 "message": "" if result == "placed" else "OrderSend failed, error 4756, retcode 10013"},
+            )[0], 200)
+        # Fleet view: one trade with a per-account breakdown.
+        status, body = self.request("/v1/trade-log", token=BRIDGE_KEY)
+        self.assertEqual(status, 200)
+        trades = json.loads(body)["trades"]
+        self.assertEqual(len(trades), 1)
+        self.assertEqual(trades[0]["counts"].get("placed"), 1)
+        self.assertEqual(trades[0]["counts"].get("rejected"), 1)
+        self.assertEqual(len(trades[0]["accounts"]), 2)
+        # Account view: did this login take the trade?
+        status, body = self.request("/v1/trade-log?login=111111", token=BRIDGE_KEY)
+        self.assertEqual(status, 200)
+        view = json.loads(body)
+        self.assertEqual(len(view["orders"]), 1)
+        self.assertEqual(view["orders"][0]["status"], "placed")
+        self.assertEqual(view["orders"][0]["ticket"], "555")
+        status, body = self.request("/v1/trade-log?login=222222", token=BRIDGE_KEY)
+        self.assertEqual(status, 200)
+        self.assertIn("retcode 10013", json.loads(body)["orders"][0]["result_message"])
+        # Auth and validation.
+        self.assertEqual(self.request("/v1/trade-log")[0], 401)
+        self.assertEqual(self.request("/v1/trade-log?login=abc", token=BRIDGE_KEY)[0], 400)
 
     def test_delivery_summary_logged_once_all_copies_final(self):
         self.register_mentor()
