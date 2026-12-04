@@ -3,17 +3,18 @@
 import { useState } from 'react'
 import { useEffect } from 'react'
 import Link from 'next/link'
-import { Activity, Cable, Download, LineChart, ReceiptText, Share, Users } from 'lucide-react'
+import { Activity, Cable, Download, LineChart, ReceiptText, ScrollText, Share, Users } from 'lucide-react'
 import { getBrowserSupabase } from '@/lib/supabase'
 import { DerivMark } from './deriv-logo'
 import { AdminClients } from './admin-clients'
 import { AdminConnected } from './admin-connected'
+import { AdminLogs } from './admin-logs'
 import { AdminMt5 } from './admin-mt5'
 import { AdminTrade } from './admin-trade'
 import { AdminTrades } from './admin-trades'
 import { ServerPayModal } from './server-pay-modal'
 
-export type AdminTab = 'home' | 'clients' | 'mt5' | 'connected' | 'trades'
+export type AdminTab = 'home' | 'clients' | 'mt5' | 'connected' | 'trades' | 'logs'
 
 const TABS: { id: AdminTab; label: string; icon: typeof LineChart }[] = [
   { id: 'home', label: 'Home', icon: LineChart },
@@ -21,6 +22,7 @@ const TABS: { id: AdminTab; label: string; icon: typeof LineChart }[] = [
   { id: 'mt5', label: 'MT5', icon: Cable },
   { id: 'connected', label: 'Connected', icon: Activity },
   { id: 'trades', label: 'Trades', icon: ReceiptText },
+  { id: 'logs', label: 'Logs', icon: ScrollText },
 ]
 
 export function AdminApp() {
@@ -157,6 +159,7 @@ export function AdminApp() {
         {tab === 'mt5' && <AdminMt5 switchTab={setTab} />}
         {tab === 'connected' && <AdminConnected />}
         {tab === 'trades' && <AdminTrades />}
+        {tab === 'logs' && <AdminLogs />}
       </div>
 
       <ServerPayModal />

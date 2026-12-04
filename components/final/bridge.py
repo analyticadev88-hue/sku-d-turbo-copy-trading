@@ -46,10 +46,19 @@ LOGIN_RE = re.compile(r"^\d{4,20}$")
 MENTOR_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
 HEARTBEAT_STALE_SEC = 30
 CLOSE_STATUSES = {"closed", "failed"}
+# Accounts below this balance cannot cover even the smallest copy trade; they
+# are treated like zero-balance accounts (paused, rotation-checked) instead of
+# rejecting every trade with no-money forever. Dust balances ($0.01-0.05) were
+# churning through every fan-out.
+MIN_BALANCE_USD = float(os.environ.get("SKUD_MIN_BALANCE_USD", "1.0"))
 # Queued orders older than this are expired instead of executed: a copy trade
 # filled much later is a stale trade at a price the mentor never saw. Sized to
 # cover boot bring-up stagger and terminal restarts across ~80 instances.
 ORDER_TTL_SECONDS = float(os.environ.get("SKUD_ORDER_TTL_SECONDS", "600"))
+# Fan-out skips accounts dark longer than this (stale heartbeat, or idle time
+# for never-reported accounts). Deliberately longer than the order TTL: an
+# account dark 11 minutes that revives 3 minutes after the click still fills.
+FANOUT_DARK_SKIP_SECONDS = float(os.environ.get("SKUD_FANOUT_DARK_SKIP_SECONDS", "1800"))
 # Orders/closes claimed by an EA that then died are swept after this long.
 CLAIM_TIMEOUT_SECONDS = float(os.environ.get("SKUD_CLAIM_TIMEOUT_SECONDS", "300"))
 # Zero-balance resource saving: empty student terminals are paused after this
@@ -57,7 +66,7 @@ CLAIM_TIMEOUT_SECONDS = float(os.environ.get("SKUD_CLAIM_TIMEOUT_SECONDS", "300"
 ZERO_BALANCE_SLEEP_AFTER = float(os.environ.get("SKUD_ZERO_BALANCE_SLEEP_AFTER", "3600"))
 ZERO_BALANCE_PATROL_INTERVAL = float(os.environ.get("SKUD_ZERO_BALANCE_PATROL_INTERVAL", "600"))
 # One paused account is woken for a funds check this often (one by one).
-ZERO_BALANCE_CHECK_INTERVAL = float(os.environ.get("SKUD_ZERO_BALANCE_CHECK_INTERVAL", "150"))
+ZERO_BALANCE_CHECK_INTERVAL = float(os.environ.get("SKUD_ZERO_BALANCE_CHECK_INTERVAL", "3600"))
 _DB_INIT_LOCK = threading.Lock()
 _INITIALIZED_DB_PATHS: set[str] = set()
 
@@ -280,6 +289,18 @@ def _initialize_db(path: Path) -> sqlite3.Connection:
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_accounts_mentor_active ON accounts(mentor_id,is_active)"
     )
+    try:
+        # Two active accounts must never share a terminal folder: pausing one
+        # would kill the other's terminal and their launches would fight.
+        connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_active_folder "
+            "ON accounts(folder_path) WHERE is_active=1 AND folder_path != ''"
+        )
+    except sqlite3.IntegrityError:
+        LOG.error(
+            "Shared terminal folders exist among active accounts, so the unique-slot "
+            "guard could not be created. Run fix-shared-slot.py, then restart the bridge."
+        )
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_copied_positions_mentor_source ON copied_positions(mentor_id,source_position_id)"
     )
@@ -772,9 +793,6 @@ class BridgeHandler(BaseHTTPRequestHandler):
         with db_session() as db:
             existing = db.execute("SELECT * FROM accounts WHERE login=?", (mentor["login"],)).fetchone()
         if existing:
-            credentials_changed = (
-                existing["password"] != mentor["password"] or existing["server"] != mentor["server"]
-            )
             folder_path = existing["folder_path"]
             with db_session() as db:
                 slot_recycled = not existing["is_active"] and db.execute(
@@ -795,7 +813,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     folder_path = str(tm.assign_slot(used))
                 except RuntimeError:
                     return None
-            elif credentials_changed or not existing["is_active"]:
+            else:
+                # Re-provisioning always restarts the terminal so a wedged EA
+                # gets a fresh process even when credentials are unchanged.
                 try:
                     tm.stop_account_terminal(existing["folder_path"])
                 except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
@@ -918,6 +938,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     else:
                         state = "starting"
                         message = "Waiting for MT5 to confirm the broker login. If this continues, verify the login, trading password, and server."
+                    issue = db.execute(
+                        "SELECT status,COALESCE(result_message,'') AS result_message,created_at FROM orders "
+                        "WHERE login=? AND status IN ('rejected','failed') AND created_at>? "
+                        "ORDER BY created_at DESC LIMIT 1",
+                        (login, now - 86400),
+                    ).fetchone()
                     return self._send(200, {
                         "login": login,
                         "terminal_connected": connected,
@@ -925,6 +951,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         "copying_ready": copying_ready,
                         "margin_mode": margin_mode,
                         "state": state,
+                        "last_trade_issue": dict(issue) if issue else None,
                         "expected_server": account["server"],
                         "reported_server": row["server"] if row else "",
                         "last_seen": row["last_seen"] if row else None,
@@ -1144,6 +1171,30 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 for row in rows
             ]
             return self._send(200, {"prices": prices, "now": now})
+        if parsed.path == "/v1/logs":
+            if not client_authed(self.headers.get("Authorization", "")):
+                return self._send(401, {"error": "Unauthorized"})
+            params = parse_qs(parsed.query)
+            file_key = params.get("file", ["current"])[0].strip() or "current"
+            if file_key != "current" and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", file_key):
+                return self._send(400, {"error": "file must be 'current' or a YYYY-MM-DD date."})
+            contains = params.get("contains", [""])[0].strip()[:200]
+            try:
+                line_count = int(params.get("lines", ["300"])[0])
+            except ValueError:
+                line_count = 300
+            line_count = max(1, min(line_count, 1000))
+            files = _log_files()
+            result = _tail_log(file_key, contains, line_count)
+            if result is None:
+                return self._send(404, {"error": "No such log file.", "files": files})
+            tail, truncated = result
+            return self._send(200, {
+                "file": file_key,
+                "files": files,
+                "lines": tail,
+                "truncated": truncated,
+            })
         if parsed.path == "/v1/trade-log":
             if not client_authed(self.headers.get("Authorization", "")):
                 return self._send(401, {"error": "Unauthorized"})
@@ -1347,6 +1398,13 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
+        if parsed.path == "/v1/terminals/restart-dark":
+            if not client_authed(self.headers.get("Authorization", "")):
+                return self._send(401, {"error": "Unauthorized"})
+            if not _trigger_restart_dark():
+                return self._send(200, {"status": "already_running"})
+            LOG.info("Restart-dark pass started by operator.")
+            return self._send(202, {"status": "started"})
         if parsed.path == "/v1/terminals/reconcile":
             if not client_authed(self.headers.get("Authorization", "")):
                 return self._send(401, {"error": "Unauthorized"})
@@ -1438,9 +1496,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 queued = 0
                 skipped_unsupported_mode = 0
                 skipped_unavailable_symbol = 0
+                skipped_dark = 0
                 if event["event_type"] == "open":
                     followers = db.execute(
-                        "SELECT a.login,a.volume_multiplier,ts.margin_mode,ts.last_seen FROM accounts a "
+                        "SELECT a.login,a.volume_multiplier,a.updated_at,ts.margin_mode,ts.last_seen FROM accounts a "
                         "LEFT JOIN terminal_status ts ON ts.login=a.login "
                         "WHERE a.mentor_id=? AND a.is_active=1 AND a.asleep=0 AND a.login!=?",
                         (event["mentor_id"], event["login"]),
@@ -1448,6 +1507,19 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     for follower in followers:
                         if follower["margin_mode"] in {"netting", "exchange"}:
                             skipped_unsupported_mode += 1
+                            continue
+                        # An account dark far beyond the order TTL is skipped
+                        # instead of queueing a near-certain expiry. The skip
+                        # threshold is deliberately longer than the TTL so an
+                        # account that revives shortly after the click can
+                        # still fill its queued order.
+                        last_seen = follower["last_seen"]
+                        if last_seen is not None:
+                            is_dark = now - last_seen >= FANOUT_DARK_SKIP_SECONDS
+                        else:
+                            is_dark = now - (follower["updated_at"] or 0) >= FANOUT_DARK_SKIP_SECONDS
+                        if is_dark:
+                            skipped_dark += 1
                             continue
                         # A live account that reports prices but not this symbol
                         # can never fill the order — fail it fast with a readable
@@ -1493,9 +1565,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     )
                     LOG.info(
                         "Mentor %s opened %s %s %.2f (position %s): queued for %d followers, "
-                        "%d currently connected.",
+                        "%d currently connected%s%s.",
                         mentor["mentor_name"], event["side"], event["symbol"], event["volume"],
                         event["position_id"], queued, connected,
+                        f", {skipped_dark} dark skipped" if skipped_dark else "",
+                        f", {skipped_unavailable_symbol} symbol skipped" if skipped_unavailable_symbol else "",
                     )
                 else:
                     copied = db.execute(
@@ -1521,6 +1595,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 "queued": queued,
                 "skipped_unsupported_mode": skipped_unsupported_mode if event["event_type"] == "open" else 0,
                 "skipped_unavailable_symbol": skipped_unavailable_symbol if event["event_type"] == "open" else 0,
+                "skipped_dark": skipped_dark if event["event_type"] == "open" else 0,
             })
         if parsed.path == "/v1/accounts":
             if not client_authed(self.headers.get("Authorization", "")):
@@ -1537,9 +1612,6 @@ class BridgeHandler(BaseHTTPRequestHandler):
             with db_session() as db:
                 existing = db.execute("SELECT * FROM accounts WHERE login=?", (account["login"],)).fetchone()
             if existing:
-                credentials_changed = (
-                    existing["password"] != account["password"] or existing["server"] != account["server"]
-                )
                 folder_path = existing["folder_path"]
                 with db_session() as db:
                     slot_recycled = not existing["is_active"] and db.execute(
@@ -1561,7 +1633,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         folder_path = str(tm.assign_slot(used))
                     except RuntimeError as error:
                         return self._send(503, {"error": str(error)})
-                elif credentials_changed or not existing["is_active"]:
+                else:
+                    # A reconnect always restarts the terminal: an EA wedged
+                    # with unchanged credentials must still get a fresh process.
                     try:
                         tm.stop_account_terminal(existing["folder_path"])
                     except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
@@ -1640,7 +1714,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 return self._send(404, {"error": "Unknown account."})
             if not account["is_active"]:
                 return self._send(409, {"error": "Account is deactivated. Reconnect it from the app first."})
-            ok, message = tm.ensure_terminal(dict(account))
+            ok, message = _launch_and_verify(account)
             if ok and account["asleep"]:
                 # An explicit launch is the operator waking this account.
                 with db_session() as db:
@@ -1664,7 +1738,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 tm.stop_account_terminal(account["folder_path"])
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
                 return self._send(503, {"error": f"Could not stop the MT5 terminal before restarting: {error}"})
-            ok, message = tm.ensure_terminal(dict(account))
+            ok, message = _launch_and_verify(account)
             if ok:
                 with db_session() as db:
                     db.execute("UPDATE accounts SET asleep=0,updated_at=? WHERE login=?", (time.time(), login))
@@ -1720,18 +1794,31 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 payload = self._read_json()
                 if not isinstance(payload, dict):
                     raise ValueError("Risk settings must be an object.")
-                multiplier = float(payload.get("volume_multiplier", 1))
-                max_positions = int(payload.get("max_positions", 0))
+                multiplier = payload.get("volume_multiplier")
+                max_positions = payload.get("max_positions")
+                if multiplier is not None:
+                    multiplier = float(multiplier)
+                    if not math.isfinite(multiplier) or not 0.01 <= multiplier <= 100:
+                        raise ValueError("volume_multiplier must be between 0.01 and 100.")
+                if max_positions is not None:
+                    max_positions = int(max_positions)
+                    if not 0 <= max_positions <= 50:
+                        raise ValueError("max_positions must be between 0 (unlimited) and 50.")
+                if multiplier is None and max_positions is None:
+                    raise ValueError("Provide volume_multiplier and/or max_positions.")
             except (json.JSONDecodeError, ValueError, TypeError, AttributeError) as error:
                 return self._send(400, {"error": str(error)})
-            if not math.isfinite(multiplier) or not 0.01 <= multiplier <= 100:
-                return self._send(400, {"error": "volume_multiplier must be between 0.01 and 100."})
-            if not 0 <= max_positions <= 50:
-                return self._send(400, {"error": "max_positions must be between 0 (unlimited) and 50."})
             with db_session() as db:
-                account = db.execute("SELECT login FROM accounts WHERE login=?", (login,)).fetchone()
+                account = db.execute(
+                    "SELECT volume_multiplier,max_positions FROM accounts WHERE login=?", (login,)
+                ).fetchone()
                 if not account:
                     return self._send(404, {"error": "Unknown account."})
+                # Partial updates keep whichever setting the caller did not send.
+                if multiplier is None:
+                    multiplier = account["volume_multiplier"]
+                if max_positions is None:
+                    max_positions = account["max_positions"]
                 db.execute(
                     "UPDATE accounts SET volume_multiplier=?,max_positions=?,updated_at=? WHERE login=?",
                     (multiplier, max_positions, time.time(), login),
@@ -2126,6 +2213,7 @@ class BridgeServer(ThreadingHTTPServer):
 
 _zero_since: dict[str, float] = {}
 _last_woken_login: str | None = None
+_last_woken_at: float = 0.0
 _check_failures: dict[str, int] = {}
 _next_check_at: dict[str, float] = {}
 # Set once the boot bring-up (batch Enter-walk or reconcile pass) has finished;
@@ -2178,12 +2266,12 @@ def patrol_zero_balances(now: float | None = None) -> None:
                 f"account is in {row['margin_mode']} mode — copy trading requires hedging",
             )
             continue
-        if (row["balance"] or 0) <= 0:
+        if (row["balance"] or 0) < MIN_BALANCE_USD:
             first_seen = _zero_since.setdefault(row["login"], now)
             if now - first_seen >= ZERO_BALANCE_SLEEP_AFTER:
                 _pause_zero_balance_terminal(
                     row, now,
-                    f"zero balance for over {ZERO_BALANCE_SLEEP_AFTER / 60:.0f} minutes",
+                    f"balance below ${MIN_BALANCE_USD:.2f} for over {ZERO_BALANCE_SLEEP_AFTER / 60:.0f} minutes",
                 )
         else:
             _zero_since.pop(row["login"], None)
@@ -2194,7 +2282,7 @@ def funds_check_pass(now: float | None = None) -> None:
     accounts: judge the account woken last pass (ready accounts resume copying,
     the rest are paused again with a growing re-check backoff so accounts whose
     terminals never report don't churn the server), then wake the next in line."""
-    global _last_woken_login
+    global _last_woken_login, _last_woken_at
     now = time.time() if now is None else now
     with db_session() as db:
         rows = db.execute(
@@ -2209,9 +2297,11 @@ def funds_check_pass(now: float | None = None) -> None:
         _last_woken_login = None
         row = next((r for r in rows if r["login"] == evaluated_login), None)
         if row:
-            fresh = row["last_seen"] is not None and now - row["last_seen"] < ZERO_BALANCE_CHECK_INTERVAL * 2
+            # Only a heartbeat from AFTER the wake proves the terminal is up;
+            # a stale pre-wake heartbeat must not pass the funds check.
+            fresh = row["last_seen"] is not None and row["last_seen"] >= _last_woken_at - 30
             hedging = (row["margin_mode"] or "") == "hedging"
-            funded = (row["balance"] or 0) > 0
+            funded = (row["balance"] or 0) >= MIN_BALANCE_USD
             if fresh and hedging and funded:
                 with db_session() as db:
                     db.execute("UPDATE accounts SET asleep=0,updated_at=? WHERE login=?", (now, row["login"]))
@@ -2250,6 +2340,7 @@ def funds_check_pass(now: float | None = None) -> None:
             return
         if launched:
             _last_woken_login = candidate["login"]
+            _last_woken_at = now
             LOG.info("Checking funds for paused login %s (one-by-one rotation).", candidate["login"])
         else:
             LOG.warning("Funds check for paused login %s failed to launch: %s",
@@ -2298,14 +2389,14 @@ def classify_zero_balance_sleepers() -> None:
     with db_session() as db:
         marked = db.execute(
             "UPDATE accounts SET asleep=1,updated_at=? WHERE is_active=1 AND asleep=0 AND role='student' "
-            "AND (login IN (SELECT login FROM terminal_status WHERE balance_updated_at IS NOT NULL AND balance<=0) "
+            "AND (login IN (SELECT login FROM terminal_status WHERE balance_updated_at IS NOT NULL AND balance<?) "
             "OR login IN (SELECT login FROM terminal_status WHERE margin_mode IN ('netting','exchange'))) "
             f"{exclude_running}",
-            (time.time(), *running),
+            (time.time(), MIN_BALANCE_USD, *running),
         ).rowcount
     if marked:
-        LOG.info("Boot: %d account(s) last reported a zero balance or netting mode — starting paused; "
-                 "the funds rotation will check them one by one.", marked)
+        LOG.info("Boot: %d account(s) last reported a low balance (under $%.2f) or netting mode — starting paused; "
+                 "the funds rotation will check them one by one.", marked, MIN_BALANCE_USD)
 
 
 def _zero_balance_patrol_loop() -> None:
@@ -2330,6 +2421,155 @@ def _funds_check_loop() -> None:
             LOG.error("Funds check failed: %s", error)
 
 
+# Seconds to wait after an operator launch/restart before confirming the
+# terminal is actually still running (catches instant-exit slots).
+LAUNCH_VERIFY_DELAY_SEC = float(os.environ.get("SKUD_LAUNCH_VERIFY_DELAY", "8"))
+
+
+_restart_dark_lock = threading.Lock()
+_restart_dark_active = False
+
+
+def restart_dark_terminals(now: float | None = None) -> dict:
+    """Restart every active student terminal that is not reporting (not running,
+    or heartbeat gone stale): stop it if it is running, then relaunch it. Runs
+    one account at a time with the normal launch stagger, so the server load is
+    the same as a batch bring-up, never a spike."""
+    now = time.time() if now is None else now
+    with db_session() as db:
+        rows = db.execute(
+            "SELECT a.*,ts.last_seen FROM accounts a "
+            "LEFT JOIN terminal_status ts ON ts.login=a.login "
+            "WHERE a.is_active=1 AND a.asleep=0 AND a.role='student'"
+        ).fetchall()
+    try:
+        running = tm.running_logins(ttl=0)
+    except RuntimeError:
+        running = set()
+    dark = [
+        row for row in rows
+        if row["last_seen"] is None or now - row["last_seen"] >= HEARTBEAT_STALE_SEC * 4
+    ]
+    restarted: list[str] = []
+    failed: list[dict] = []
+    for row in dark:
+        login = row["login"]
+        try:
+            if login in running:
+                tm.stop_account_terminal(row["folder_path"])
+            ok, message = tm.ensure_terminal(dict(row))
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            ok, message = False, str(error)[:200]
+        if ok:
+            restarted.append(login)
+            _check_failures.pop(login, None)
+            _next_check_at.pop(login, None)
+        else:
+            failed.append({"login": login, "message": message})
+    LOG.info(
+        "Restart-dark pass: %d dark account(s), %d restarted, %d failed.",
+        len(dark), len(restarted), len(failed),
+    )
+    for item in failed:
+        LOG.warning("Restart-dark failed for %s: %s", item["login"], item["message"])
+    return {"dark": len(dark), "restarted": len(restarted), "failed": failed}
+
+
+def _restart_dark_worker() -> None:
+    global _restart_dark_active
+    try:
+        restart_dark_terminals()
+    except Exception as error:  # never let the worker die silently
+        LOG.error("Restart-dark pass failed: %s", error)
+    finally:
+        with _restart_dark_lock:
+            _restart_dark_active = False
+
+
+# The bridge periodically restarts terminals that stopped reporting (wedged
+# EAs), one at a time with the normal stagger. 0 disables the schedule.
+RESTART_DARK_INTERVAL = float(os.environ.get("SKUD_RESTART_DARK_INTERVAL", "21600"))
+
+
+def _trigger_restart_dark() -> bool:
+    """Start a restart-dark pass in the background; False if one is running."""
+    global _restart_dark_active
+    with _restart_dark_lock:
+        if _restart_dark_active:
+            return False
+        _restart_dark_active = True
+    threading.Thread(target=_restart_dark_worker, daemon=True).start()
+    return True
+
+
+def _restart_dark_loop() -> None:
+    while True:
+        time.sleep(RESTART_DARK_INTERVAL)
+        try:
+            if _trigger_restart_dark():
+                LOG.info("Scheduled restart-dark pass started.")
+        except Exception as error:  # never let the loop die
+            LOG.error("Scheduled restart-dark pass failed to start: %s", error)
+
+
+def _launch_and_verify(account: sqlite3.Row) -> tuple[bool, str]:
+    """Launch a terminal and confirm it survives the first few seconds, so the
+    admin gets the real outcome instead of an optimistic 'launched'."""
+    ok, message = tm.ensure_terminal(dict(account))
+    if not ok:
+        return False, message
+    if LAUNCH_VERIFY_DELAY_SEC > 0:
+        time.sleep(LAUNCH_VERIFY_DELAY_SEC)
+    try:
+        if account["login"] not in tm.running_logins(ttl=0):
+            LOG.error("Login %s terminal exited immediately after launch.", account["login"])
+            return False, (
+                "The terminal started but exited immediately. Check Windows Defender quarantine "
+                "and Event Viewer for this slot, or delete the slot folder and wake it again."
+            )
+    except RuntimeError:
+        pass  # could not verify; report the launch as-is
+    return True, message
+
+
+def _log_dir() -> Path:
+    return Path(os.environ.get("SKUD_LOG_DIR", ROOT / "logs"))
+
+
+def _log_files() -> list[str]:
+    directory = _log_dir()
+    files = []
+    if (directory / "bridge.log").exists():
+        files.append("current")
+    for path in sorted(directory.glob("bridge.log.*"), reverse=True):
+        suffix = path.name[len("bridge.log."):]
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", suffix):
+            files.append(suffix)
+    return files
+
+
+def _tail_log(file_key: str, contains: str, max_lines: int) -> tuple[list[str], bool] | None:
+    """Last `max_lines` lines of a bridge log file (optionally substring-
+    filtered, case-insensitive). Reads at most the last 2 MB of the file so a
+    busy day's log opens instantly."""
+    directory = _log_dir()
+    path = directory / ("bridge.log" if file_key == "current" else f"bridge.log.{file_key}")
+    if not path.is_file():
+        return None
+    truncated = path.stat().st_size > 2_000_000
+    with path.open("rb") as handle:
+        if truncated:
+            handle.seek(-2_000_000, 2)
+        data = handle.read()
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    if truncated and lines:
+        lines = lines[1:]  # drop the partial first line
+    if contains:
+        needle = contains.casefold()
+        lines = [line for line in lines if needle in line.casefold()]
+    return lines[-max_lines:], truncated
+
+
 def summarize_deliveries(backfill: bool = False) -> None:
     """Log one delivery receipt per mentor trade once every copy has reached a
     final state: how many clients took the trade and why the rest did not.
@@ -2339,7 +2579,8 @@ def summarize_deliveries(backfill: bool = False) -> None:
             "SELECT mentor_id,source_position_id,symbol,order_type,volume,"
             "COUNT(*) AS total,"
             "SUM(CASE WHEN status='placed' THEN 1 ELSE 0 END) AS placed,"
-            "SUM(CASE WHEN status='rejected' THEN 1 ELSE 0 END) AS rejected,"
+            "SUM(CASE WHEN status='rejected' AND COALESCE(result_message,'') LIKE 'Insufficient margin%' THEN 1 ELSE 0 END) AS margin_blocked,"
+            "SUM(CASE WHEN status='rejected' AND COALESCE(result_message,'') NOT LIKE 'Insufficient margin%' THEN 1 ELSE 0 END) AS rejected,"
             "SUM(CASE WHEN status='failed' AND COALESCE(result_message,'') LIKE 'Risk limit%' THEN 1 ELSE 0 END) AS risk_capped,"
             "SUM(CASE WHEN status='failed' AND COALESCE(result_message,'') LIKE 'Order expired%' THEN 1 ELSE 0 END) AS expired,"
             "SUM(CASE WHEN status='failed' AND COALESCE(result_message,'') LIKE '%hedging%' THEN 1 ELSE 0 END) AS netting_blocked,"
@@ -2360,10 +2601,10 @@ def summarize_deliveries(backfill: bool = False) -> None:
             if not backfill:
                 LOG.info(
                     "Delivery %s %s %.2f (mentor position %s): %d/%d placed — "
-                    "%d risk-capped, %d expired offline, %d netting-blocked, "
+                    "%d insufficient-margin, %d risk-capped, %d expired offline, %d netting-blocked, "
                     "%d rejected by broker, %d other failed.",
                     row["symbol"], row["order_type"], row["volume"], row["source_position_id"],
-                    row["placed"], row["total"], row["risk_capped"], row["expired"],
+                    row["placed"], row["total"], row["margin_blocked"], row["risk_capped"], row["expired"],
                     row["netting_blocked"], row["rejected"], row["other_failed"],
                 )
 
@@ -2417,7 +2658,7 @@ def main() -> None:
         raise SystemExit("Set SKUD_BRIDGE_KEY (32+ characters) before starting.")
     with db_session():
         pass
-    log_dir = Path(os.environ.get("SKUD_LOG_DIR", ROOT / "logs"))
+    log_dir = _log_dir()
     log_dir.mkdir(parents=True, exist_ok=True)
     file_handler = logging.handlers.TimedRotatingFileHandler(
         log_dir / "bridge.log", when="midnight", backupCount=30, encoding="utf-8",
@@ -2431,6 +2672,8 @@ def main() -> None:
     classify_zero_balance_sleepers()
     threading.Thread(target=_zero_balance_patrol_loop, daemon=True).start()
     threading.Thread(target=_funds_check_loop, daemon=True).start()
+    if RESTART_DARK_INTERVAL > 0:
+        threading.Thread(target=_restart_dark_loop, daemon=True).start()
     host = os.environ.get("SKUD_HOST", "127.0.0.1")
     port = int(os.environ.get("SKUD_PORT", "8765"))
     server = BridgeServer((host, port), BridgeHandler)

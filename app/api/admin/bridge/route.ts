@@ -60,6 +60,25 @@ export async function POST(request: Request) {
     return jsonError('Invalid assignment details.', 400)
   }
 
+  if (payload.action === 'restart-dark') {
+    let response: Response
+    try {
+      response = await fetch(`${config.base}/v1/terminals/restart-dark`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${config.key}` },
+        cache: 'no-store',
+        signal: AbortSignal.timeout(15_000),
+      })
+    } catch {
+      return jsonError('Could not reach the MT5 bridge.', 502)
+    }
+    const body = await response.json().catch(() => null)
+    return Response.json(body ?? { error: 'Invalid response from the MT5 bridge.' }, {
+      status: response.status,
+      headers: { 'Cache-Control': 'no-store' },
+    })
+  }
+
   if (payload.action === 'launch' || payload.action === 'pause' || payload.action === 'restart') {
     const login = String(payload.login ?? '').trim()
     if (!/^\d{4,20}$/.test(login)) {
@@ -71,7 +90,7 @@ export async function POST(request: Request) {
         method: 'POST',
         headers: { Authorization: `Bearer ${config.key}` },
         cache: 'no-store',
-        signal: AbortSignal.timeout(20_000),
+        signal: AbortSignal.timeout(60_000),
       })
     } catch {
       return jsonError('Could not reach the MT5 bridge.', 502)

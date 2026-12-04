@@ -1,6 +1,6 @@
 // SkuD student execution EA. Runs only on VPS-managed follower accounts.
 #property strict
-#property version "8.10"
+#property version "8.12"
 
 input string BridgeUrl = "http://127.0.0.1:8765";
 // Fixed at compile time on purpose. Chart profiles (.chr) can only override
@@ -31,7 +31,7 @@ int OnInit()
    if(PollSeconds < 1 || ReportSeconds < 1 || StringLen(EaToken) < 32)
       return INIT_PARAMETERS_INCORRECT;
    EventSetTimer(PollSeconds);
-   Print("SkuD Student EA build 8.10 ready. MT5 login: ", (long)AccountInfoInteger(ACCOUNT_LOGIN));
+   Print("SkuD Student EA build 8.12 ready. MT5 login: ", (long)AccountInfoInteger(ACCOUNT_LOGIN));
    Print("Allow WebRequest for ", BridgeUrl, " in MT5 Options > Expert Advisors.");
    return INIT_SUCCEEDED;
 }
@@ -98,17 +98,32 @@ void PollBridge()
    {
       string retry_response;
       int retry_status;
-      if(!HttpRequest("POST", BridgeUrl + g_pending_result_path,
-                      g_pending_result_body, retry_response, retry_status) || retry_status != 200)
+      bool retry_sent = HttpRequest("POST", BridgeUrl + g_pending_result_path,
+                                    g_pending_result_body, retry_response, retry_status);
+      if(retry_sent && (retry_status == 404 || retry_status == 409))
+      {
+         // Permanent: unknown order or already-final result. Anything else
+         // (401/403/408/429/5xx) is transient - keep retrying so a bad token
+         // or a rate limit never silently loses a real fill's ack.
+         Print("SkuD result for command ", g_pending_result_id,
+               " permanently rejected, HTTP ", retry_status, " - discarding.");
+         g_pending_result_id = "";
+         g_pending_result_path = "";
+         g_pending_result_body = "";
+      }
+      else if(!retry_sent || retry_status != 200)
       {
          Print("SkuD result retry pending for command ", g_pending_result_id,
                ", HTTP ", retry_status, ", response: ", retry_response);
          return;
       }
-      Print("SkuD result retry acknowledged for command ", g_pending_result_id);
-      g_pending_result_id = "";
-      g_pending_result_path = "";
-      g_pending_result_body = "";
+      else
+      {
+         Print("SkuD result retry acknowledged for command ", g_pending_result_id);
+         g_pending_result_id = "";
+         g_pending_result_path = "";
+         g_pending_result_body = "";
+      }
    }
 
    // Drain the queue in a tight loop: claim -> execute -> ack, until the bridge
@@ -253,6 +268,37 @@ bool ExecuteOrder(const string symbol, const string order_type, const double req
    }
 
    request.comment = g_order_comment;
+   string margin_note = "";
+   if(request.action == TRADE_ACTION_DEAL)
+   {
+      double required_margin = 0;
+      if(OrderCalcMargin(request.type, symbol, volume, request.price, required_margin))
+      {
+         double free_margin = AccountInfoDouble(ACCOUNT_MARGIN_FREE);
+         if(required_margin > free_margin && required_margin > 0)
+         {
+            // Shrink to the largest step-valid volume the free margin affords
+            // instead of skipping the trade entirely.
+            double affordable = MathFloor((volume * free_margin / required_margin) / volume_step + 1e-9) * volume_step;
+            affordable = NormalizeDouble(affordable, 8);
+            if(affordable >= min_volume)
+            {
+               Print("SkuD margin-limited: shrinking ", DoubleToString(volume, 4), " to ",
+                     DoubleToString(affordable, 4), " (free margin ", DoubleToString(free_margin, 2), ")");
+               margin_note = " [margin-limited: opened " + DoubleToString(affordable, 2) +
+                             " of " + DoubleToString(volume, 2) + " requested]";
+               volume = affordable;
+               request.volume = volume;
+            }
+            else
+            {
+               message = "Insufficient margin: need " + DoubleToString(required_margin, 2) + " " +
+                         AccountInfoString(ACCOUNT_CURRENCY) + ", free " + DoubleToString(free_margin, 2);
+               return false;
+            }
+         }
+      }
+   }
    ResetLastError();
    if(!OrderSend(request, result))
    {
@@ -280,7 +326,7 @@ bool ExecuteOrder(const string symbol, const string order_type, const double req
          }
       }
    }
-   message = "Accepted by MT5, retcode " + IntegerToString((int)result.retcode);
+   message = "Accepted by MT5, retcode " + IntegerToString((int)result.retcode) + margin_note;
    return true;
 }
 
@@ -540,9 +586,20 @@ void SendStatus()
       : "MT5 disconnected or login failed on " + server;
    double balance = authorized ? AccountInfoDouble(ACCOUNT_BALANCE) : 0;
    string currency = authorized ? AccountInfoString(ACCOUNT_CURRENCY) : "";
+   bool trade_allowed = AccountInfoInteger(ACCOUNT_TRADE_ALLOWED) &&
+                        TerminalInfoInteger(TERMINAL_TRADE_ALLOWED);
+   string margin_mode_text = "";
+   if(authorized)
+   {
+      ENUM_ACCOUNT_MARGIN_MODE mode = (ENUM_ACCOUNT_MARGIN_MODE)AccountInfoInteger(ACCOUNT_MARGIN_MODE);
+      margin_mode_text = mode == ACCOUNT_MARGIN_MODE_RETAIL_HEDGING ? "hedging"
+         : mode == ACCOUNT_MARGIN_MODE_EXCHANGE ? "exchange" : "netting";
+   }
    string body = "{\"login\":\"" + login + "\",\"connected\":" +
                  (authorized ? "true" : "false") +
-                 ",\"message\":\"" + JsonEscape(message) + "\"," +
+                 ",\"trading_allowed\":" + (trade_allowed ? "true" : "false") +
+                 ",\"margin_mode\":\"" + margin_mode_text + "\"," +
+                 "\"message\":\"" + JsonEscape(message) + "\"," +
                  "\"server\":\"" + JsonEscape(server) + "\"," +
                  "\"balance\":" + DoubleToString(balance, 2) +
                  ",\"currency\":\"" + JsonEscape(currency) + "\"}";

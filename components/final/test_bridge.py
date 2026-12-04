@@ -90,8 +90,10 @@ class BridgeTests(unittest.TestCase):
             db.execute("DELETE FROM accounts")
         bridge._zero_since.clear()
         bridge._last_woken_login = None
+        bridge._last_woken_at = 0.0
         bridge._check_failures.clear()
         bridge._next_check_at.clear()
+        bridge._restart_dark_active = False
 
     def test_database_schema_is_initialized_once_per_path(self):
         path = Path(self.temp_dir.name) / "initialized-once.sqlite3"
@@ -1063,7 +1065,8 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(accounts["654321"]["role"], "student")
         self.assertAlmostEqual(accounts["654321"]["volume_multiplier"], 1)
         # Re-provisioning without an explicit role keeps the stored role.
-        self.assertEqual(self.provision()[0], 200)
+        with patch.object(bridge.tm, "stop_account_terminal", lambda folder, timeout_sec=15: None):
+            self.assertEqual(self.provision()[0], 200)
         status, body = self.request("/v1/accounts", token=BRIDGE_KEY)
         accounts = {row["login"]: row for row in json.loads(body)["accounts"]}
         self.assertEqual(accounts["123456"]["role"], "mentor")
@@ -1136,7 +1139,10 @@ class BridgeTests(unittest.TestCase):
 
     def test_launch_endpoint_starts_one_account(self):
         self.provision(login="123456", mentor_id="mentor-skud-01")
-        status, _ = self.request("/v1/accounts/123456/launch", "POST", BRIDGE_KEY)
+        with patch.object(bridge, "LAUNCH_VERIFY_DELAY_SEC", 0), \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")), \
+             patch.object(bridge.tm, "running_logins", return_value={"123456"}):
+            status, _ = self.request("/v1/accounts/123456/launch", "POST", BRIDGE_KEY)
         self.assertEqual(status, 200)
         with bridge.db_session() as db:
             row = db.execute("SELECT is_active FROM accounts WHERE login='123456'").fetchone()
@@ -1374,8 +1380,17 @@ class BridgeTests(unittest.TestCase):
         self.provision(login="123456")
         with bridge.db_session() as db:
             db.execute("UPDATE accounts SET asleep=1 WHERE login='123456'")
-        self.provision(login="123456")
+        with patch.object(bridge.tm, "stop_account_terminal", lambda folder, timeout_sec=15: None):
+            self.provision(login="123456")
         self.assertEqual(self._asleep_flag("123456"), 0)
+
+    def test_reconnect_restarts_terminal_even_with_same_credentials(self):
+        self.provision(login="123456")
+        with patch.object(bridge.tm, "stop_account_terminal") as stop, \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure:
+            self.provision(login="123456")
+        stop.assert_called_once()
+        ensure.assert_called_once()
 
     def test_reconcile_leaves_sleeping_accounts_paused(self):
         self.provision(login="111111")
@@ -1393,18 +1408,31 @@ class BridgeTests(unittest.TestCase):
         self.provision(login="123456")
         with bridge.db_session() as db:
             db.execute("UPDATE accounts SET asleep=1 WHERE login='123456'")
-        with patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")):
+        with patch.object(bridge, "LAUNCH_VERIFY_DELAY_SEC", 0), \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")), \
+             patch.object(bridge.tm, "running_logins", return_value={"123456"}):
             status, body = self.request("/v1/accounts/123456/launch", "POST", BRIDGE_KEY)
         self.assertEqual(status, 200, body)
         self.assertTrue(json.loads(body)["launched"])
         self.assertEqual(self._asleep_flag("123456"), 0)
 
+    def test_launch_reports_when_terminal_exits_immediately(self):
+        self.provision(login="123456")
+        with patch.object(bridge, "LAUNCH_VERIFY_DELAY_SEC", 0), \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")), \
+             patch.object(bridge.tm, "running_logins", return_value=set()):
+            status, body = self.request("/v1/accounts/123456/launch", "POST", BRIDGE_KEY)
+        self.assertEqual(status, 503)
+        self.assertIn("exited immediately", json.loads(body)["message"])
+
     def test_restart_endpoint_stops_then_launches(self):
         self.provision(login="123456")
         with bridge.db_session() as db:
             db.execute("UPDATE accounts SET asleep=1 WHERE login='123456'")
-        with patch.object(bridge.tm, "stop_account_terminal") as stop, \
-             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure:
+        with patch.object(bridge, "LAUNCH_VERIFY_DELAY_SEC", 0), \
+             patch.object(bridge.tm, "stop_account_terminal") as stop, \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure, \
+             patch.object(bridge.tm, "running_logins", return_value={"123456"}):
             status, body = self.request("/v1/accounts/123456/restart", "POST", BRIDGE_KEY)
         self.assertEqual(status, 200, body)
         stop.assert_called_once()
@@ -1524,6 +1552,154 @@ class BridgeTests(unittest.TestCase):
         # Auth and validation.
         self.assertEqual(self.request("/v1/trade-log")[0], 401)
         self.assertEqual(self.request("/v1/trade-log?login=abc", token=BRIDGE_KEY)[0], 400)
+
+    def test_restart_dark_restarts_only_stale_accounts(self):
+        self.provision(login="111111")
+        self.provision(login="222222")
+        self._report_balance("111111", 100.0)
+        with patch.object(bridge.tm, "running_logins", return_value={"111111"}), \
+             patch.object(bridge.tm, "stop_account_terminal") as stop, \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure:
+            result = bridge.restart_dark_terminals()
+        self.assertEqual(result["dark"], 1)
+        self.assertEqual(result["restarted"], 1)
+        ensure.assert_called_once()
+        self.assertEqual(ensure.call_args.args[0]["login"], "222222")
+        stop.assert_not_called()
+
+    def test_restart_dark_endpoint_requires_auth_and_starts(self):
+        self.assertEqual(self.request("/v1/terminals/restart-dark", "POST")[0], 401)
+        with patch.object(bridge, "restart_dark_terminals",
+                          return_value={"dark": 0, "restarted": [], "failed": []}):
+            status, body = self.request("/v1/terminals/restart-dark", "POST", BRIDGE_KEY)
+        self.assertEqual(status, 202)
+        self.assertEqual(json.loads(body)["status"], "started")
+
+    def test_logs_endpoint_tails_and_filters(self):
+        with tempfile.TemporaryDirectory() as log_dir:
+            log_path = Path(log_dir) / "bridge.log"
+            log_path.write_text(
+                "line one alpha\nline two bravo\nline three alpha\n", encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"SKUD_LOG_DIR": log_dir}):
+                self.assertEqual(self.request("/v1/logs")[0], 401)
+                status, body = self.request("/v1/logs?contains=alpha", token=BRIDGE_KEY)
+                self.assertEqual(status, 200)
+                result = json.loads(body)
+                self.assertEqual(result["lines"], ["line one alpha", "line three alpha"])
+                self.assertEqual(result["files"], ["current"])
+                self.assertFalse(result["truncated"])
+                status, body = self.request("/v1/logs", token=BRIDGE_KEY)
+                self.assertEqual(len(json.loads(body)["lines"]), 3)
+                self.assertEqual(self.request("/v1/logs?file=2020-01-01", token=BRIDGE_KEY)[0], 404)
+                self.assertEqual(self.request("/v1/logs?file=..%2Fsecret", token=BRIDGE_KEY)[0], 400)
+
+    def test_mentor_event_skips_accounts_dark_beyond_the_ttl(self):
+        self.register_mentor()
+        self.provision(login="111111", mentor_id="mentor-skud-01")
+        self.provision(login="222222", mentor_id="mentor-skud-01")
+        self._report_balance("111111", 100.0)
+        # 222222 never reported and has been idle far beyond the dark-skip threshold.
+        with bridge.db_session() as db:
+            db.execute("UPDATE accounts SET updated_at=? WHERE login='222222'",
+                       (time.time() - bridge.FANOUT_DARK_SKIP_SECONDS - 60,))
+        status, body = self.mentor_event(event_id="8800000002", position_id="8800000002")
+        self.assertEqual(status, 202, body)
+        result = json.loads(body)
+        self.assertEqual(result["queued"], 1)
+        self.assertEqual(result["skipped_dark"], 1)
+        with bridge.db_session() as db:
+            rows = {row["login"] for row in db.execute(
+                "SELECT login FROM orders WHERE source_event_id='8800000002'"
+            ).fetchall()}
+        self.assertEqual(rows, {"111111"})
+
+    def test_mentor_event_queues_accounts_dark_less_than_the_skip_threshold(self):
+        self.register_mentor()
+        self.provision(login="111111", mentor_id="mentor-skud-01")
+        self._report_balance("111111", 100.0)
+        # Heartbeat older than the order TTL but inside the dark-skip window:
+        # the account may still revive and fill, so the order is queued.
+        with bridge.db_session() as db:
+            db.execute("UPDATE terminal_status SET last_seen=? WHERE login='111111'",
+                       (time.time() - bridge.ORDER_TTL_SECONDS - 60,))
+        status, body = self.mentor_event(event_id="8800000003", position_id="8800000003")
+        self.assertEqual(status, 202, body)
+        result = json.loads(body)
+        self.assertEqual(result["queued"], 1)
+        self.assertEqual(result["skipped_dark"], 0)
+
+    def test_funds_check_ignores_heartbeat_from_before_the_wake(self):
+        self.provision(login="123456")
+        with bridge.db_session() as db:
+            db.execute("UPDATE accounts SET asleep=1,updated_at=? WHERE login='123456'",
+                       (time.time() - 10_000,))
+        with patch.object(bridge.tm, "stop_account_terminal", lambda folder, timeout_sec=15: None), \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")):
+            bridge.funds_check_pass(now=time.time())
+            # A stale pre-wake heartbeat with funds must NOT pass the check.
+            self._report_balance("123456", 500.0)
+            with bridge.db_session() as db:
+                db.execute("UPDATE terminal_status SET last_seen=? WHERE login='123456'",
+                           (time.time() - 3600,))
+            bridge.funds_check_pass(now=time.time() + 60)
+        self.assertEqual(self._asleep_flag("123456"), 1)
+
+    def test_active_accounts_cannot_share_a_terminal_folder(self):
+        self.provision(login="111111")
+        self.provision(login="222222")
+        with bridge.db_session() as db:
+            folder = db.execute(
+                "SELECT folder_path FROM accounts WHERE login='111111'"
+            ).fetchone()["folder_path"]
+        with self.assertRaises(sqlite3.IntegrityError):
+            with bridge.db_session() as db:
+                db.execute("UPDATE accounts SET folder_path=? WHERE login='222222'", (folder,))
+
+    def test_dust_balance_account_is_paused(self):
+        self.provision(login="123456")
+        self._report_balance("123456", 0.03)
+        with patch.object(bridge.tm, "running_logins", return_value={"123456"}), \
+             patch.object(bridge.tm, "stop_account_terminal") as stop, \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")):
+            bridge.patrol_zero_balances(now=time.time())
+            bridge._zero_since["123456"] = time.time() - bridge.ZERO_BALANCE_SLEEP_AFTER - 5
+            bridge.patrol_zero_balances(now=time.time())
+            stop.assert_called_once()
+        self.assertEqual(self._asleep_flag("123456"), 1)
+
+    def test_woken_sleeper_with_dust_balance_is_paused_again(self):
+        self.provision(login="123456")
+        with bridge.db_session() as db:
+            db.execute("UPDATE accounts SET asleep=1,updated_at=? WHERE login='123456'",
+                       (time.time() - 10_000,))
+        with patch.object(bridge.tm, "stop_account_terminal") as stop, \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")):
+            bridge.funds_check_pass(now=time.time())
+            self._report_balance("123456", 0.50)
+            bridge.funds_check_pass(now=time.time() + 60)
+            stop.assert_called_once()
+        self.assertEqual(self._asleep_flag("123456"), 1)
+
+    def test_status_reports_last_trade_issue(self):
+        self.provision(login="123456")
+        _, created = self.request("/v1/orders", "POST", BRIDGE_KEY,
+                                  {"login": "123456", "orders": [{
+                                      "symbol": "EURUSD", "order_type": "MARKET_BUY", "volume": 0.1,
+                                  }]},
+                                  {"Idempotency-Key": "issue-01"})
+        order_id = json.loads(created)["orders"][0]["id"]
+        self.assertEqual(self.request("/v1/commands/next?login=123456", token="test-ea-token")[0], 200)
+        self.assertEqual(self.request(
+            f"/v1/commands/{order_id}/result", "POST", "test-ea-token",
+            {"status": "rejected", "ticket": "",
+             "message": "Insufficient margin: need 100.00 USD, free 5.00"},
+        )[0], 200)
+        status, body = self.request("/v1/status?login=123456", token=BRIDGE_KEY)
+        self.assertEqual(status, 200)
+        issue = json.loads(body)["last_trade_issue"]
+        self.assertIn("Insufficient margin", issue["result_message"])
+        self.assertEqual(issue["status"], "rejected")
 
     def test_delivery_summary_logged_once_all_copies_final(self):
         self.register_mentor()

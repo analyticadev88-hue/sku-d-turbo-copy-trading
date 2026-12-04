@@ -54,6 +54,7 @@ function Write-SourceFile([string]$Path, [string]$Text) {
 foreach ($path in @($mq5, $mqh)) {
     $text = Read-SourceFile $path
     $updated = $text -replace 'build \d+(\.\d+)? ready', "build $Build ready"
+    $updated = $updated -replace '#property version "\d+(\.\d+)?"', ('#property version "{0}"' -f $Build)
     if ($updated -ne $text) {
         Write-SourceFile $path $updated
         Write-Host "Stamped 'build $Build ready' into $(Split-Path $path -Leaf)" -ForegroundColor Green

@@ -32,6 +32,7 @@ export function AdminConnected() {
   const [lastLoadedAt, setLastLoadedAt] = useState<number | null>(null)
   const [sweepBusy, setSweepBusy] = useState(false)
   const [sweepMessage, setSweepMessage] = useState<{ text: string; error: boolean } | null>(null)
+  const [restartDarkBusy, setRestartDarkBusy] = useState(false)
   const [query, setQuery] = useState('')
   const [rowActions, setRowActions] = useState<Record<string, { busy: 'launch' | 'pause' | 'restart' | null; message: string | null; error: boolean }>>({})
   const inFlight = useRef(false)
@@ -128,11 +129,10 @@ export function AdminConnected() {
       })
       const result = await response.json() as { message?: string; error?: string }
       if (!response.ok) throw new Error(result.error ?? result.message ?? 'The request failed.')
-      const message = action === 'launch'
-        ? 'Terminal starting — the EA reports its balance within ~2 minutes, then it trades or parks itself.'
-        : action === 'restart'
-          ? 'Restarting — fresh terminal and EA within ~2 minutes. If it still goes dark after this, the client needs to fix their MT5 login.'
-          : 'Paused — skipped by bring-ups; the funds rotation re-checks it automatically.'
+      const detail = typeof result.message === 'string' && result.message ? `${result.message}. ` : ''
+      const message = action === 'pause'
+        ? 'Paused — skipped by bring-ups; the funds rotation re-checks it automatically.'
+        : `${detail}The EA reports within ~2 minutes; if the heartbeat stays old, check the slot on the server.`
       setRowActions((current) => ({
         ...current,
         [login]: { busy: null, message, error: false },
@@ -143,6 +143,37 @@ export function AdminConnected() {
         ...current,
         [login]: { busy: null, message: error instanceof Error ? error.message : 'The request failed.', error: true },
       }))
+    }
+  }
+
+  async function restartDark() {
+    setRestartDarkBusy(true)
+    setSweepMessage(null)
+    try {
+      const { data: sessionData } = await getBrowserSupabase().auth.getSession()
+      const accessToken = sessionData.session?.access_token
+      if (!accessToken) throw new Error('Sign in to continue.')
+      const response = await fetch('/api/admin/bridge', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-supabase-access-token': accessToken,
+        },
+        body: JSON.stringify({ action: 'restart-dark' }),
+      })
+      const result = await response.json() as { status?: string; error?: string }
+      if (!response.ok) throw new Error(result.error ?? 'Could not start the restart pass.')
+      setSweepMessage({
+        text: result.status === 'already_running'
+          ? 'A restart pass is already running — watch the heartbeats return.'
+          : 'Restart pass started — dark terminals relaunch one by one (~5s apart). Watch the heartbeats come back.',
+        error: false,
+      })
+      window.setTimeout(() => void load(true), 10_000)
+    } catch (error) {
+      setSweepMessage({ text: error instanceof Error ? error.message : 'Could not start the restart pass.', error: true })
+    } finally {
+      setRestartDarkBusy(false)
     }
   }
 
@@ -173,6 +204,16 @@ export function AdminConnected() {
           </p>
         </div>
         <div className="flex shrink-0 flex-col items-end gap-2 sm:flex-row">
+          <button
+            type="button"
+            onClick={() => void restartDark()}
+            disabled={restartDarkBusy || notReportingCount === 0}
+            aria-label="Restart all terminals that are not reporting"
+            className="inline-flex min-h-10 items-center gap-2 rounded-md border border-amber-400/40 px-3 text-xs font-extrabold text-amber-300 transition-colors hover:border-amber-400/70 hover:text-amber-200 disabled:cursor-wait disabled:opacity-50"
+          >
+            <Zap className="size-4" aria-hidden="true" />
+            {restartDarkBusy ? 'Starting…' : `Restart dark (${notReportingCount})`}
+          </button>
           <button
             type="button"
             onClick={() => void sweepExpired()}
