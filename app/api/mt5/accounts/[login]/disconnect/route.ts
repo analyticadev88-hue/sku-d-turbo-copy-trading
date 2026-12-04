@@ -57,6 +57,13 @@ export async function POST(
   }
 
   const body = await bridgeResponse.json().catch(() => null)
+  if (bridgeResponse.status === 404) {
+    // The bridge no longer knows this account, so nothing is trading it —
+    // that is the state the user asked for. Let them clear it locally.
+    return Response.json({ status: 'deactivated', login, terminal_stopped: false }, {
+      headers: { 'Cache-Control': 'no-store' },
+    })
+  }
   if (!bridgeResponse.ok) {
     console.error('[mt5 disconnect] bridge error for login', login, bridgeResponse.status, JSON.stringify(body))
     return Response.json({ error: 'We could not disconnect your MT5 account right now. Please try again in a moment.' }, {

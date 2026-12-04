@@ -76,7 +76,7 @@ export async function POST(request: Request) {
     return jsonError('We could not connect your MT5 account right now. Please try again in a moment or contact your mentor.', 502)
   }
 
-  const expires = Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60
+  const expires = Math.floor(Date.now() / 1000) + 3650 * 24 * 60 * 60
   const statusSignature = createHmac('sha256', bridgeKey)
     .update(`${login}:${expires}`)
     .digest('base64url')

@@ -61,6 +61,8 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
   const [liveStatus, setLiveStatus] = useState<Mt5Status | null>(null)
   const [accountDialogOpen, setAccountDialogOpen] = useState(false)
   const [accountSheetOpen, setAccountSheetOpen] = useState(false)
+  const [disconnecting, setDisconnecting] = useState(false)
+  const [disconnectError, setDisconnectError] = useState<string | null>(null)
   const [userEmail, setUserEmail] = useState<string | null>(null)
   const statusRequestInFlight = useRef(false)
 
@@ -138,14 +140,16 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
     }
   }, [liveAccount, hasConfirmedBalance])
 
-  async function signOut() {
+  async function signOut(): Promise<boolean> {
     setAccountSheetOpen(false)
     const account = liveAccount
     if (account) {
+      setDisconnecting(true)
+      setDisconnectError(null)
       try {
         const { data: sessionData } = await getBrowserSupabase().auth.getSession()
         const accessToken = sessionData.session?.access_token
-        await fetch(`/api/mt5/accounts/${encodeURIComponent(account.login)}/disconnect`, {
+        const response = await fetch(`/api/mt5/accounts/${encodeURIComponent(account.login)}/disconnect`, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${account.statusToken}`,
@@ -153,19 +157,34 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
             'x-session-id': loadClientSessionId() ?? '',
           },
         })
+        if (!response.ok) {
+          const result = await response.json().catch(() => null) as { error?: string } | null
+          setDisconnectError(
+            response.status === 401
+              ? 'Your session has expired. Sign in to your MT5 account again, then press Disconnect.'
+              : result?.error ?? 'We could not disconnect your account. It is still connected and trading — please try again.',
+          )
+          return false
+        }
       } catch {
-        // Even if the server is unreachable, still end the local session.
+        setDisconnectError('We could not reach the server. Your account is still connected and trading — please try again.')
+        return false
+      } finally {
+        setDisconnecting(false)
       }
     }
     clearStoredAccount()
     setAccountConnected(false)
     setLiveAccount(null)
     setLiveStatus(null)
+    setDisconnectError(null)
     setTab('home')
+    return true
   }
 
   async function signOutOfApp() {
-    await signOut()
+    const disconnected = await signOut()
+    if (!disconnected) return
     clearClientSessionId()
     await getBrowserSupabase().auth.signOut()
     window.location.assign('/dashboard?login=1')
@@ -195,6 +214,8 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
           mentorId={mentorId}
           greeting={greeting}
           firstName={firstName}
+          disconnecting={disconnecting}
+          disconnectError={disconnectError}
           onConnect={openAccountDialog}
           onSignOut={signOut}
           onAccountDetails={() => setAccountSheetOpen(true)}
@@ -297,6 +318,8 @@ function HomeView({
   mentorId,
   greeting,
   firstName,
+  disconnecting,
+  disconnectError,
   onConnect,
   onSignOut,
   onAccountDetails,
@@ -308,6 +331,8 @@ function HomeView({
   mentorId: string
   greeting: string
   firstName: string
+  disconnecting: boolean
+  disconnectError: string | null
   onConnect: () => void
   onSignOut: () => void
   onAccountDetails: () => void
@@ -361,7 +386,7 @@ function HomeView({
               <DerivMark className="size-8 shrink-0 rounded-none bg-transparent text-2xl text-primary" />
               <span className="min-w-0"><span className="block text-[8px] font-extrabold uppercase tracking-[0.14em] text-white/45">Login ID</span><span className="mt-1 block truncate font-mono text-sm font-extrabold tabular-nums text-white">{preview ? '345643' : liveAccount?.login ?? 'Not connected'}</span></span>
             </button>
-            {accountConnected ? <button type="button" onClick={onSignOut} className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-sm border border-white/15 px-3 text-[9px] font-extrabold uppercase tracking-[0.08em] text-white/75 transition-colors hover:border-primary/50 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"><LogOut className="size-3.5" aria-hidden="true" />Disconnect</button> : <button type="button" onClick={onConnect} className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-sm bg-primary px-3 text-[9px] font-extrabold uppercase tracking-[0.08em] text-white transition-colors hover:bg-primary/85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">Sign in <ArrowRight className="size-3.5" aria-hidden="true" /></button>}
+            {accountConnected ? <button type="button" onClick={onSignOut} disabled={disconnecting} className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-sm border border-white/15 px-3 text-[9px] font-extrabold uppercase tracking-[0.08em] text-white/75 transition-colors hover:border-primary/50 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:opacity-60"><LogOut className="size-3.5" aria-hidden="true" />{disconnecting ? 'Disconnecting…' : 'Disconnect'}</button> : <button type="button" onClick={onConnect} className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-sm bg-primary px-3 text-[9px] font-extrabold uppercase tracking-[0.08em] text-white transition-colors hover:bg-primary/85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">Sign in <ArrowRight className="size-3.5" aria-hidden="true" /></button>}
           </div>
         </div>
         {accountConnected && <p className="mt-3 px-1 text-[9px] leading-relaxed text-white/40">{preview ? 'Preview account details only. Not connected to a broker.' : 'MT5 connected'}</p>}
@@ -369,6 +394,9 @@ function HomeView({
           <p className="mt-2 px-1 text-[9px] leading-relaxed text-amber-400/90">
             The robot couldn&apos;t open your last trade: {liveStatus.last_trade_issue.result_message}. Add funds or lower your trade size in Profile → Risk settings.
           </p>
+        )}
+        {accountConnected && disconnectError && (
+          <p className="mt-2 px-1 text-[9px] leading-relaxed text-[#e52f49]">{disconnectError}</p>
         )}
       </section>
     </div>
