@@ -80,6 +80,15 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
   const hasConfirmedBalance = Boolean(
     liveStatus?.terminal_connected && typeof liveStatus.balance === 'number',
   )
+  const loginInvalid = liveStatus?.state === 'login_unverified' || liveStatus?.state === 'server_mismatch'
+  const statusLabel = preview || !accountConnected ? 'Connected'
+    : loginInvalid ? 'Invalid account'
+    : liveStatus?.state === 'connected' || hasConfirmedBalance ? 'Connected'
+    : liveStatus?.state === 'disconnected' ? 'Reconnecting…'
+    : 'Checking…'
+  const statusColor = statusLabel === 'Connected' ? 'text-[#4bb543]'
+    : statusLabel === 'Invalid account' ? 'text-[#e52f49]'
+    : 'text-amber-400'
 
   useEffect(() => {
     if (preview) return
@@ -127,18 +136,16 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
       }
     }
 
-    if (!hasConfirmedBalance) {
-      void refreshStatus()
-      interval = setInterval(() => {
-        if (document.visibilityState === 'visible') void refreshStatus()
-      }, 15_000)
-    }
+    void refreshStatus()
+    interval = setInterval(() => {
+      if (document.visibilityState === 'visible') void refreshStatus()
+    }, 15_000)
 
     return () => {
       active = false
       if (interval) clearInterval(interval)
     }
-  }, [liveAccount, hasConfirmedBalance])
+  }, [liveAccount])
 
   async function signOut(): Promise<boolean> {
     setAccountSheetOpen(false)
@@ -216,6 +223,8 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
           firstName={firstName}
           disconnecting={disconnecting}
           disconnectError={disconnectError}
+          statusLabel={statusLabel}
+          statusColor={statusColor}
           onConnect={openAccountDialog}
           onSignOut={signOut}
           onAccountDetails={() => setAccountSheetOpen(true)}
@@ -275,13 +284,13 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
                 <p className="text-[9px] font-extrabold uppercase tracking-[0.16em] text-white/45">{preview ? 'Preview account' : 'MT5 account'}</p>
                 <p className="mt-1 text-sm font-extrabold">Deriv MT5</p>
               </div>
-              <span className="rounded-sm border border-primary/30 bg-primary/10 px-2 py-1 text-[9px] font-extrabold uppercase tracking-[0.1em] text-primary">{preview ? 'Sample' : 'Connected'}</span>
+              <span className="rounded-sm border border-primary/30 bg-primary/10 px-2 py-1 text-[9px] font-extrabold uppercase tracking-[0.1em] text-primary">{preview ? 'Sample' : statusLabel}</span>
             </div>
-            <p className="mt-5 text-3xl font-extrabold text-[#4bb543]">Connected</p>
+            <p className={`mt-5 text-3xl font-extrabold ${statusColor}`}>{statusLabel}</p>
             <dl className="mt-4 divide-y divide-white/10 border-y border-white/10 text-xs">
               <div className="flex justify-between gap-4 py-3"><dt className="text-white/50">Login</dt><dd className="font-mono font-semibold">{preview ? '345643' : liveAccount?.login ?? 'Not connected'}</dd></div>
               <div className="flex justify-between gap-4 py-3"><dt className="text-white/50">Server</dt><dd className="font-semibold">{preview ? 'Deriv-Demo' : liveAccount?.server ?? '—'}</dd></div>
-              <div className="flex justify-between gap-4 py-3"><dt className="text-white/50">Connection</dt><dd className="max-w-[65%] text-right font-semibold text-primary">{preview ? 'Preview only' : 'Connected'}</dd></div>
+              <div className="flex justify-between gap-4 py-3"><dt className="text-white/50">Connection</dt><dd className="max-w-[65%] text-right font-semibold text-primary">{preview ? 'Preview only' : statusLabel}</dd></div>
             </dl>
           </div>
           <button
@@ -320,6 +329,8 @@ function HomeView({
   firstName,
   disconnecting,
   disconnectError,
+  statusLabel,
+  statusColor,
   onConnect,
   onSignOut,
   onAccountDetails,
@@ -333,6 +344,8 @@ function HomeView({
   firstName: string
   disconnecting: boolean
   disconnectError: string | null
+  statusLabel: string
+  statusColor: string
   onConnect: () => void
   onSignOut: () => void
   onAccountDetails: () => void
@@ -376,7 +389,7 @@ function HomeView({
             <div className="mb-4 flex items-end justify-between gap-3 border-b border-white/10 pb-4">
               <div>
                 <p className="text-[8px] font-extrabold uppercase tracking-[0.15em] text-white/40">Status</p>
-                <p className="mt-1 text-2xl font-extrabold text-[#4bb543]">Connected</p>
+                <p className={`mt-1 text-2xl font-extrabold ${statusColor}`}>{statusLabel}</p>
               </div>
               {preview && <span className="pb-1 text-[8px] font-bold uppercase tracking-[0.1em] text-white/35">Sample</span>}
             </div>
@@ -389,7 +402,10 @@ function HomeView({
             {accountConnected ? <button type="button" onClick={onSignOut} disabled={disconnecting} className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-sm border border-white/15 px-3 text-[9px] font-extrabold uppercase tracking-[0.08em] text-white/75 transition-colors hover:border-primary/50 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:opacity-60"><LogOut className="size-3.5" aria-hidden="true" />{disconnecting ? 'Disconnecting…' : 'Disconnect'}</button> : <button type="button" onClick={onConnect} className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-sm bg-primary px-3 text-[9px] font-extrabold uppercase tracking-[0.08em] text-white transition-colors hover:bg-primary/85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">Sign in <ArrowRight className="size-3.5" aria-hidden="true" /></button>}
           </div>
         </div>
-        {accountConnected && <p className="mt-3 px-1 text-[9px] leading-relaxed text-white/40">{preview ? 'Preview account details only. Not connected to a broker.' : 'MT5 connected'}</p>}
+        {accountConnected && (preview || statusLabel === 'Connected') && <p className="mt-3 px-1 text-[9px] leading-relaxed text-white/40">{preview ? 'Preview account details only. Not connected to a broker.' : 'MT5 connected'}</p>}
+        {accountConnected && !preview && statusLabel === 'Invalid account' && liveStatus?.message && (
+          <p className="mt-2 px-1 text-[9px] leading-relaxed text-[#e52f49]">{liveStatus.message}</p>
+        )}
         {accountConnected && !preview && liveStatus?.last_trade_issue?.result_message && (
           <p className="mt-2 px-1 text-[9px] leading-relaxed text-amber-400/90">
             The robot couldn&apos;t open your last trade: {liveStatus.last_trade_issue.result_message}. Add funds or lower your trade size in Profile → Risk settings.
