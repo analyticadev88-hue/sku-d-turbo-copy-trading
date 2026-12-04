@@ -50,6 +50,7 @@ type Mt5Status = {
   message?: string
   state?: string
   balance_updated_at?: number | null
+  last_trade_issue?: { status: string; result_message: string; created_at: number } | null
 }
 
 export function Dashboard({ preview = false, membershipExpiresAt }: DashboardProps) {
@@ -364,6 +365,11 @@ function HomeView({
           </div>
         </div>
         {accountConnected && <p className="mt-3 px-1 text-[9px] leading-relaxed text-white/40">{preview ? 'Preview account details only. Not connected to a broker.' : 'MT5 connected'}</p>}
+        {accountConnected && !preview && liveStatus?.last_trade_issue?.result_message && (
+          <p className="mt-2 px-1 text-[9px] leading-relaxed text-amber-400/90">
+            The robot couldn&apos;t open your last trade: {liveStatus.last_trade_issue.result_message}. Add funds or lower your trade size in Profile → Risk settings.
+          </p>
+        )}
       </section>
     </div>
   )
