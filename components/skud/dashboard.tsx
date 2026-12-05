@@ -407,11 +407,6 @@ function HomeView({
         {accountConnected && !preview && statusLabel !== 'Connected' && liveStatus?.message && (
           <p className={`mt-2 px-1 text-[9px] leading-relaxed ${statusLabel === 'Invalid account' ? 'text-[#e52f49]' : 'text-amber-400/90'}`}>{liveStatus.message}</p>
         )}
-        {accountConnected && !preview && liveStatus?.last_trade_issue?.result_message && (
-          <p className="mt-2 px-1 text-[9px] leading-relaxed text-amber-400/90">
-            The robot couldn&apos;t open your last trade: {liveStatus.last_trade_issue.result_message}. Add funds or lower your trade size in Profile → Risk settings.
-          </p>
-        )}
         {accountConnected && disconnectError && (
           <p className="mt-2 px-1 text-[9px] leading-relaxed text-[#e52f49]">{disconnectError}</p>
         )}
