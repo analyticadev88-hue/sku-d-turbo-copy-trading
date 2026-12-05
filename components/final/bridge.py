@@ -2131,6 +2131,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 known = db.execute("SELECT 1 FROM accounts WHERE login=?", (login,)).fetchone()
                 if not known:
                     return self._send(403, {"error": "Heartbeat login is not a registered SkuD account."})
+                previous = db.execute(
+                    "SELECT connected,ever_connected FROM terminal_status WHERE login=?", (login,)
+                ).fetchone()
                 db.execute(
                     "INSERT INTO terminal_status(login,connected,trading_allowed,ever_connected,last_seen,message,server,balance,currency,margin_mode,balance_updated_at) "
                     "VALUES(?,?,?,?,?,?,?,?,?,?,?) "
@@ -2146,8 +2149,41 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     (login, int(connected), int(trading_allowed), int(connected), heartbeat_at,
                      message, server, balance, currency, margin_mode, heartbeat_at),
                 )
+            _log_status_transition(
+                login,
+                None if previous is None else bool(previous["connected"]),
+                bool(previous["ever_connected"]) if previous is not None else False,
+                connected, server, balance, currency, margin_mode,
+            )
             return self._send(200, {"status": "recorded"})
         return self._send(404, {"error": "Not found"})
+
+
+_auth_fail_log_at: dict[str, float] = {}
+AUTH_FAIL_LOG_COOLDOWN = 1800.0
+
+
+def _log_status_transition(login: str, prev_connected: bool | None, ever_connected: bool,
+                           connected: bool, server: str, balance: float,
+                           currency: str, margin_mode: str) -> None:
+    """Log broker-connection transitions once per change, never per heartbeat:
+    heartbeats arrive every 10s per terminal, so steady states stay silent."""
+    if prev_connected is not None and prev_connected == connected:
+        return
+    if connected:
+        LOG.info("Login %s is now connected to %s (balance %.2f %s, %s).",
+                 login, server or "unknown", balance, currency or "",
+                 margin_mode or "mode unknown")
+        return
+    now = time.time()
+    if now - _auth_fail_log_at.get(login, 0.0) < AUTH_FAIL_LOG_COOLDOWN:
+        return
+    _auth_fail_log_at[login] = now
+    if ever_connected:
+        LOG.info("Login %s lost its broker connection on %s.", login, server or "unknown")
+    else:
+        LOG.warning("Login %s: broker login failed on %s — check the MT5 login, "
+                    "trading password, and exact server name.", login, server or "unknown")
 
 
 def _run_batch(batch_size: int) -> None:

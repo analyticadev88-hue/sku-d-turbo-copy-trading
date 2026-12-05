@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import sqlite3
 import tempfile
@@ -94,6 +95,7 @@ class BridgeTests(unittest.TestCase):
         bridge._check_failures.clear()
         bridge._next_check_at.clear()
         bridge._restart_dark_active = False
+        bridge._auth_fail_log_at.clear()
 
     def test_database_schema_is_initialized_once_per_path(self):
         path = Path(self.temp_dir.name) / "initialized-once.sqlite3"
@@ -1635,6 +1637,38 @@ class BridgeTests(unittest.TestCase):
                 "SELECT login FROM orders WHERE source_event_id='8800000004'"
             ).fetchall()}
         self.assertEqual(rows, {"111111"})
+
+    def _log_records(self, level):
+        records = []
+        handler = logging.Handler()
+        handler.setLevel(level)
+        handler.emit = records.append
+        bridge.LOG.addHandler(handler)
+        self.addCleanup(bridge.LOG.removeHandler, handler)
+        return records
+
+    def test_status_transitions_log_once_and_reserve_warning_for_never_connected(self):
+        with self.assertLogs(bridge.LOG, level="INFO") as captured:
+            bridge._log_status_transition("123456", None, False, True,
+                                          "DerivSVG-Server-02", 100.0, "USD", "hedging")
+        self.assertTrue(any("is now connected" in line for line in captured.output))
+        with self.assertLogs(bridge.LOG, level="WARNING") as captured:
+            bridge._log_status_transition("123456", None, False, False,
+                                          "DerivSVG-Server-02", 0.0, "", "")
+        self.assertTrue(any("broker login failed" in line for line in captured.output))
+        warnings = self._log_records(logging.WARNING)
+        # Within the cooldown a repeat failure stays silent, even after a flap.
+        bridge._log_status_transition("123456", True, False, False,
+                                      "DerivSVG-Server-02", 0.0, "", "")
+        # A previously-connected account dropping is info, not a credentials warning.
+        bridge._log_status_transition("654321", True, True, False,
+                                      "DerivSVG-Server-02", 0.0, "", "")
+        self.assertEqual([r for r in warnings if r.levelno >= logging.WARNING], [])
+        infos = self._log_records(logging.INFO)
+        # No transition, no log.
+        bridge._log_status_transition("654321", True, True, True,
+                                      "DerivSVG-Server-02", 100.0, "USD", "hedging")
+        self.assertEqual(infos, [])
 
     def test_mentor_event_queues_accounts_dark_less_than_the_skip_threshold(self):
         self.register_mentor()
