@@ -84,6 +84,7 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
   const statusLabel = preview || !accountConnected ? 'Connected'
     : loginInvalid ? 'Invalid account'
     : liveStatus?.state === 'connected' || hasConfirmedBalance ? 'Connected'
+    : liveStatus?.state === 'sleeping' ? 'Paused'
     : liveStatus?.state === 'disconnected' ? 'Reconnecting…'
     : 'Checking…'
   const statusColor = statusLabel === 'Connected' ? 'text-[#4bb543]'
@@ -403,8 +404,8 @@ function HomeView({
           </div>
         </div>
         {accountConnected && (preview || statusLabel === 'Connected') && <p className="mt-3 px-1 text-[9px] leading-relaxed text-white/40">{preview ? 'Preview account details only. Not connected to a broker.' : 'MT5 connected'}</p>}
-        {accountConnected && !preview && statusLabel === 'Invalid account' && liveStatus?.message && (
-          <p className="mt-2 px-1 text-[9px] leading-relaxed text-[#e52f49]">{liveStatus.message}</p>
+        {accountConnected && !preview && statusLabel !== 'Connected' && liveStatus?.message && (
+          <p className={`mt-2 px-1 text-[9px] leading-relaxed ${statusLabel === 'Invalid account' ? 'text-[#e52f49]' : 'text-amber-400/90'}`}>{liveStatus.message}</p>
         )}
         {accountConnected && !preview && liveStatus?.last_trade_issue?.result_message && (
           <p className="mt-2 px-1 text-[9px] leading-relaxed text-amber-400/90">
