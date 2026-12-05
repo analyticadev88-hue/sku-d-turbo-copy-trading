@@ -888,7 +888,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             with db_session() as db:
                 if login:
                     account = db.execute(
-                        "SELECT server,is_active FROM accounts WHERE login=?", (login,)
+                        "SELECT server,is_active,asleep FROM accounts WHERE login=?", (login,)
                     ).fetchone()
                     if not account:
                         return self._send(404, {"error": "Unknown MT5 student account."})
@@ -911,7 +911,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         connected and trading_allowed and margin_mode == "hedging"
                         if mode_known else None
                     )
-                    if row and row["connected"] and not server_matches:
+                    if account["asleep"]:
+                        state = "sleeping"
+                        message = "Paused: zero balance. It restarts automatically when funds arrive."
+                    elif row and row["connected"] and not server_matches:
                         state = "server_mismatch"
                         message = f"MT5 reports server {row['server'] or 'unknown'}; expected {account['server']}."
                     elif connected and not mode_known:
