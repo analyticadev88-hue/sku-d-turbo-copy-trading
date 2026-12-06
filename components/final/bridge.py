@@ -2196,8 +2196,24 @@ def _log_status_transition(login: str, prev_connected: bool | None, ever_connect
                     "trading password, and exact server name.", login, server or "unknown")
 
 
-PUSH_NOTIFY_URL = os.environ.get("SKUD_PUSH_URL", "").strip()
-PUSH_NOTIFY_SECRET = os.environ.get("SKUD_PUSH_SECRET", "").strip()
+def _load_push_settings(settings_path: Path | None = None) -> tuple[str, str]:
+    """Push-alert settings: environment variables win, then push-notify.json
+    next to this file. The file lives inside the SkuD folder so the settings
+    survive a move to a new server along with everything else."""
+    url = os.environ.get("SKUD_PUSH_URL", "").strip()
+    secret = os.environ.get("SKUD_PUSH_SECRET", "").strip()
+    if url and secret:
+        return url, secret
+    path = settings_path or (ROOT / "push-notify.json")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return url, secret
+    return (url or str(data.get("url", "")).strip(),
+            secret or str(data.get("secret", "")).strip())
+
+
+PUSH_NOTIFY_URL, PUSH_NOTIFY_SECRET = _load_push_settings()
 
 
 def _post_push_notification(payload: dict) -> None:
@@ -2769,6 +2785,10 @@ def main() -> None:
     port = int(os.environ.get("SKUD_PORT", "8765"))
     server = BridgeServer((host, port), BridgeHandler)
     LOG.info("SkuD bridge listening at http://%s:%d", host, port)
+    if PUSH_NOTIFY_URL and PUSH_NOTIFY_SECRET:
+        LOG.info("Trade push alerts enabled via %s", PUSH_NOTIFY_URL)
+    else:
+        LOG.info("Trade push alerts disabled (set SKUD_PUSH_URL/SKUD_PUSH_SECRET or push-notify.json).")
     batch_size = int(os.environ.get("SKUD_BOOT_BATCH_SIZE", "0") or "0")
     single_mode = os.environ.get("SKUD_BOOT_SINGLE", "0") == "1"
     single_login = os.environ.get("SKUD_BOOT_SINGLE_LOGIN", "").strip()

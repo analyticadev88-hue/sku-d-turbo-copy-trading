@@ -186,6 +186,22 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(lookup_status, 200)
         self.assertEqual(json.loads(lookup_body)["ticket"], "98765")
 
+    def test_push_settings_env_wins_then_falls_back_to_config_file(self):
+        env = {key: value for key, value in os.environ.items()
+               if key not in {"SKUD_PUSH_URL", "SKUD_PUSH_SECRET"}}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "push-notify.json"
+            path.write_text(json.dumps(
+                {"url": "https://www.skudturbo.com/api/push/trade", "secret": "file-secret"}))
+            with patch.dict(os.environ, env, clear=True):
+                self.assertEqual(bridge._load_push_settings(path),
+                                 ("https://www.skudturbo.com/api/push/trade", "file-secret"))
+                self.assertEqual(bridge._load_push_settings(Path(folder) / "missing.json"), ("", ""))
+            with patch.dict(os.environ, {**env, "SKUD_PUSH_URL": "https://env.example.com",
+                                         "SKUD_PUSH_SECRET": "env-secret"}, clear=True):
+                self.assertEqual(bridge._load_push_settings(path),
+                                 ("https://env.example.com", "env-secret"))
+
     def test_placed_result_triggers_trade_push_once_and_rejection_does_not(self):
         self.provision()
         order = {"symbol": "Volatility 10 (1s) Index", "order_type": "MARKET_SELL", "volume": 0.5,
