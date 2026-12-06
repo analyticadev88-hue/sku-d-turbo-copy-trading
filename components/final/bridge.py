@@ -22,6 +22,8 @@ import sqlite3
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -2005,7 +2007,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": str(error)})
             with db_session() as db:
                 existing = db.execute(
-                    "SELECT status,ticket,result_message,login,mentor_id,source_position_id FROM orders WHERE id=?",
+                    "SELECT status,ticket,result_message,login,mentor_id,source_position_id,symbol,order_type,volume "
+                    "FROM orders WHERE id=?",
                     (match.group(1),),
                 ).fetchone()
                 if not existing:
@@ -2029,6 +2032,13 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     )
             if not updated:
                 return self._send(404, {"error": "Unknown or already completed order."})
+            if result["status"] == "placed":
+                _post_push_notification({
+                    "login": existing["login"],
+                    "symbol": existing["symbol"],
+                    "side": "buy" if "BUY" in existing["order_type"] else "sell",
+                    "volume": existing["volume"],
+                })
             return self._send(200, {"status": "recorded"})
         match = re.fullmatch(r"/v1/closes/([0-9a-f-]+)/result", parsed.path)
         if match:
@@ -2184,6 +2194,33 @@ def _log_status_transition(login: str, prev_connected: bool | None, ever_connect
     else:
         LOG.warning("Login %s: broker login failed on %s — check the MT5 login, "
                     "trading password, and exact server name.", login, server or "unknown")
+
+
+PUSH_NOTIFY_URL = os.environ.get("SKUD_PUSH_URL", "").strip()
+PUSH_NOTIFY_SECRET = os.environ.get("SKUD_PUSH_SECRET", "").strip()
+
+
+def _post_push_notification(payload: dict) -> None:
+    """Fire-and-forget trade alert to the web app. Notifications must never
+    block or break order processing, so delivery runs on a daemon thread and
+    every failure is swallowed into a warning."""
+    if not PUSH_NOTIFY_URL or not PUSH_NOTIFY_SECRET:
+        return
+    def worker() -> None:
+        try:
+            request = urllib.request.Request(
+                PUSH_NOTIFY_URL,
+                data=json.dumps(payload).encode(),
+                headers={"Authorization": f"Bearer {PUSH_NOTIFY_SECRET}",
+                         "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(request, timeout=8) as response:
+                response.read()
+        except Exception as error:
+            LOG.warning("Trade push for login %s could not be delivered: %s",
+                        payload.get("login"), error)
+    threading.Thread(target=worker, daemon=True).start()
 
 
 def _run_batch(batch_size: int) -> None:

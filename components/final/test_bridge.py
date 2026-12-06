@@ -186,6 +186,42 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(lookup_status, 200)
         self.assertEqual(json.loads(lookup_body)["ticket"], "98765")
 
+    def test_placed_result_triggers_trade_push_once_and_rejection_does_not(self):
+        self.provision()
+        order = {"symbol": "Volatility 10 (1s) Index", "order_type": "MARKET_SELL", "volume": 0.5,
+                 "entry_price": 0, "tp_enabled": False, "tp_distance": 0}
+        _, created_body = self.request("/v1/orders", "POST", BRIDGE_KEY,
+                                       {"login": "123456", "orders": [order]},
+                                       {"Idempotency-Key": "push-placed-01"})
+        order_id = json.loads(created_body)["orders"][0]["id"]
+        self.assertEqual(self.request("/v1/commands/next?login=123456", token="test-ea-token")[0], 200)
+        with patch.object(bridge, "_post_push_notification") as push:
+            status, _ = self.request(f"/v1/commands/{order_id}/result", "POST", "test-ea-token",
+                                     {"status": "placed", "ticket": "98765", "message": "Placed"})
+            self.assertEqual(status, 200)
+            push.assert_called_once()
+            payload = push.call_args[0][0]
+            self.assertEqual(payload["login"], "123456")
+            self.assertEqual(payload["symbol"], "Volatility 10 (1s) Index")
+            self.assertEqual(payload["side"], "sell")
+            self.assertEqual(payload["volume"], 0.5)
+        with patch.object(bridge, "_post_push_notification") as push:
+            status, body = self.request(f"/v1/commands/{order_id}/result", "POST", "test-ea-token",
+                                        {"status": "placed", "ticket": "98765", "message": "Placed"})
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(body)["replayed"])
+            push.assert_not_called()
+        _, rejected_body = self.request("/v1/orders", "POST", BRIDGE_KEY,
+                                        {"login": "123456", "orders": [order]},
+                                        {"Idempotency-Key": "push-rejected-01"})
+        rejected_id = json.loads(rejected_body)["orders"][0]["id"]
+        self.assertEqual(self.request("/v1/commands/next?login=123456", token="test-ea-token")[0], 200)
+        with patch.object(bridge, "_post_push_notification") as push:
+            status, _ = self.request(f"/v1/commands/{rejected_id}/result", "POST", "test-ea-token",
+                                     {"status": "rejected", "ticket": "", "message": "No money"})
+            self.assertEqual(status, 200)
+            push.assert_not_called()
+
     def test_ea_rejection_reason_is_returned_to_client(self):
         self.provision()
         order = {"symbol": "EURUSD", "order_type": "MARKET_BUY", "volume": 0.1,
