@@ -24,6 +24,7 @@ import { MaintenanceModal } from './maintenance-modal'
 import { Mt5ConnectDialog } from './mt5-connect'
 import { RiskSettings } from './risk-settings'
 import { PushAlerts } from './push-alerts'
+import { FundsRecheck } from './funds-recheck'
 
 const DEFAULT_MENTOR_ID = 'SkudTurbo'
 
@@ -407,6 +408,9 @@ function HomeView({
         {accountConnected && (preview || statusLabel === 'Connected') && <p className="mt-3 px-1 text-[9px] leading-relaxed text-white/40">{preview ? 'Preview account details only. Not connected to a broker.' : 'MT5 connected'}</p>}
         {accountConnected && !preview && statusLabel !== 'Connected' && liveStatus?.message && (
           <p className={`mt-2 px-1 text-[9px] leading-relaxed ${statusLabel === 'Invalid account' ? 'text-[#e52f49]' : 'text-amber-400/90'}`}>{liveStatus.message}</p>
+        )}
+        {accountConnected && !preview && statusLabel === 'Paused' && liveAccount && (
+          <FundsRecheck account={liveAccount} />
         )}
         {accountConnected && disconnectError && (
           <p className="mt-2 px-1 text-[9px] leading-relaxed text-[#e52f49]">{disconnectError}</p>
