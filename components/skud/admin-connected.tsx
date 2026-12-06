@@ -265,7 +265,7 @@ export function AdminConnected() {
             </div>
           </div>
           <p className="mt-2 text-[10px] leading-relaxed text-white/40">
-            {totalCount} active MT5 accounts. Connected accounts with funds receive every trade; "Not reporting" means the terminal runs but its EA never checks in — restart it, and if it stays dark, check that slot's MQL5 logs.
+            {totalCount} active MT5 accounts. Connected accounts with funds receive every trade; "Not reporting" means the terminal runs but its EA never checks in — restart it, and if it stays dark, check that slot's MQL5 logs. Paused accounts have no funds and restart automatically when money arrives.
           </p>
         </>
       )}
