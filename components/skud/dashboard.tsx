@@ -23,6 +23,7 @@ import { DerivMark } from './deriv-logo'
 import { MaintenanceModal } from './maintenance-modal'
 import { Mt5ConnectDialog } from './mt5-connect'
 import { RiskSettings } from './risk-settings'
+import { PushAlerts } from './push-alerts'
 
 const DEFAULT_MENTOR_ID = 'SkudTurbo'
 
@@ -472,6 +473,8 @@ function ProfileView({
       </section>
 
       {!preview && <RiskSettings />}
+
+      {!preview && <PushAlerts />}
 
       <section aria-labelledby="profile-details" className="flex flex-col gap-3">
         <h2 id="profile-details" className="text-[10px] font-extrabold uppercase tracking-[0.18em] text-muted-foreground">Personal details</h2>

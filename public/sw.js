@@ -1,4 +1,4 @@
-const CACHE = 'skud-turbo-v2'
+const CACHE = 'skud-turbo-v3'
 const PRECACHE = [
   '/',
   '/offline.html',
@@ -64,4 +64,37 @@ self.addEventListener('fetch', (event) => {
       ),
     )
   }
+})
+
+
+self.addEventListener('push', (event) => {
+  let data = {}
+  try {
+    data = event.data ? event.data.json() : {}
+  } catch (error) {
+    data = {}
+  }
+  event.waitUntil(
+    self.registration.showNotification(data.title || 'SkuD Turbo', {
+      body: data.body || '',
+      icon: '/icons/icon-192.png',
+      badge: '/icons/icon-192.png',
+      tag: 'skud-trade',
+      renotify: true,
+      data: { url: data.url || '/dashboard' },
+    }),
+  )
+})
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close()
+  const url = (event.notification.data && event.notification.data.url) || '/dashboard'
+  event.waitUntil(
+    clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
+      for (const client of list) {
+        if (client.url.indexOf('/dashboard') !== -1 && 'focus' in client) return client.focus()
+      }
+      return clients.openWindow(url)
+    }),
+  )
 })

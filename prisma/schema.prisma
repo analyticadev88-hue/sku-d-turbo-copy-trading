@@ -40,6 +40,7 @@ model User {
   updatedAt       DateTime       @updatedAt
   subscriptions   Subscription[]
   payments        PaymentOrder[]
+  pushSubscriptions PushSubscription[]
 
   @@index([accessStatus, createdAt])
 }
@@ -68,4 +69,17 @@ model PaymentOrder {
   updatedAt DateTime      @updatedAt
 
   @@index([userId, status])
+}
+
+model PushSubscription {
+  id        String   @id @default(cuid())
+  userId    String   @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  login     String
+  endpoint  String   @unique
+  p256dh    String
+  auth      String
+  createdAt DateTime @default(now())
+
+  @@index([login])
 }
