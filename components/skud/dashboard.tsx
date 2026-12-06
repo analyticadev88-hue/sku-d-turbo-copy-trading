@@ -294,6 +294,7 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
               <div className="flex justify-between gap-4 py-3"><dt className="text-white/50">Login</dt><dd className="font-mono font-semibold">{preview ? '345643' : liveAccount?.login ?? 'Not connected'}</dd></div>
               <div className="flex justify-between gap-4 py-3"><dt className="text-white/50">Server</dt><dd className="font-semibold">{preview ? 'Deriv-Demo' : liveAccount?.server ?? '—'}</dd></div>
               <div className="flex justify-between gap-4 py-3"><dt className="text-white/50">Connection</dt><dd className="max-w-[65%] text-right font-semibold text-primary">{preview ? 'Preview only' : statusLabel}</dd></div>
+              <div className="flex justify-between gap-4 py-3"><dt className="text-white/50">Balance</dt><dd className="font-semibold">{preview ? '10,000.00 USD' : typeof liveStatus?.balance === 'number' ? `${liveStatus.balance.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${liveStatus.currency}` : '—'}</dd></div>
             </dl>
           </div>
           <button
@@ -393,6 +394,11 @@ function HomeView({
               <div>
                 <p className="text-[8px] font-extrabold uppercase tracking-[0.15em] text-white/40">Status</p>
                 <p className={`mt-1 text-2xl font-extrabold ${statusColor}`}>{statusLabel}</p>
+                {statusLabel === 'Connected' && !preview && typeof liveStatus?.balance === 'number' && (
+                  <p className="mt-1 text-sm font-bold text-white/70">
+                    {liveStatus.balance.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} {liveStatus.currency}
+                  </p>
+                )}
               </div>
               {preview && <span className="pb-1 text-[8px] font-bold uppercase tracking-[0.1em] text-white/35">Sample</span>}
             </div>
