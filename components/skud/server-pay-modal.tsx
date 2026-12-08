@@ -20,10 +20,16 @@ type ServerPaySummary = {
   showModal: boolean
 }
 
+const SNOOZE_SESSION_KEY = 'skud-server-pay-snoozed'
+const SNOOZE_COUNT_KEY = 'skud-server-pay-snooze-count'
+const MAX_SNOOZES = 10
+
 export function ServerPayModal() {
   const [summary, setSummary] = useState<ServerPaySummary | null>(null)
   const [verifying, setVerifying] = useState(false)
   const [verifyError, setVerifyError] = useState<string | null>(null)
+  const [snoozed, setSnoozed] = useState(false)
+  const [snoozeCount, setSnoozeCount] = useState(0)
 
   const load = useCallback(async () => {
     try {
@@ -67,15 +73,32 @@ export function ServerPayModal() {
   }
 
   useEffect(() => {
-    // --- REMOVED: seeding dismissed state from sessionStorage ---
-    // setDismissed(sessionStorage.getItem(DISMISS_KEY) === '1')
+    try {
+      setSnoozeCount(Number(localStorage.getItem(SNOOZE_COUNT_KEY)) || 0)
+      setSnoozed(sessionStorage.getItem(SNOOZE_SESSION_KEY) === '1')
+    } catch {
+      // Storage unavailable — snoozing simply won't persist.
+    }
     void load()
     const timer = setInterval(load, 30_000)
     return () => clearInterval(timer)
   }, [load])
 
+  function snooze() {
+    const count = snoozeCount + 1
+    try {
+      localStorage.setItem(SNOOZE_COUNT_KEY, String(count))
+      sessionStorage.setItem(SNOOZE_SESSION_KEY, '1')
+    } catch {
+      // Storage unavailable — the modal just reappears next load.
+    }
+    setSnoozeCount(count)
+    setSnoozed(true)
+  }
+
   // --- REMOVED: dismissed check (was `if (!summary?.showModal || dismissed) return null`) ---
   if (!summary?.showModal) return null
+  if (snoozed) return null
 
   const totalUsd = `$${summary.totalDue.toFixed(2)} USD`
 
@@ -123,6 +146,19 @@ export function ServerPayModal() {
         >
           {verifying ? 'Checking payment…' : 'Card updated'}
         </button>
+        {snoozeCount < MAX_SNOOZES ? (
+          <button
+            type="button"
+            onClick={snooze}
+            className="mt-2 inline-flex min-h-10 w-full items-center justify-center rounded-md border border-white/15 px-4 text-[10px] font-extrabold uppercase tracking-[0.1em] text-white/60 transition-colors hover:border-white/35 hover:text-white"
+          >
+            Remind me later
+          </button>
+        ) : (
+          <p className="mt-3 text-center text-[10px] leading-relaxed text-white/40">
+            No reminders left on this device — please update your card.
+          </p>
+        )}
       </DialogContent>
     </Dialog>
   )
