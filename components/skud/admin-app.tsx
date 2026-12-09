@@ -12,7 +12,7 @@ import { AdminLogs } from './admin-logs'
 import { AdminMt5 } from './admin-mt5'
 import { AdminTrade } from './admin-trade'
 import { AdminTrades } from './admin-trades'
-import { ServerPayModal } from './server-pay-modal'
+// import { ServerPayModal } from './server-pay-modal'
 
 export type AdminTab = 'home' | 'clients' | 'mt5' | 'connected' | 'trades' | 'logs'
 
@@ -162,7 +162,9 @@ export function AdminApp() {
         {tab === 'logs' && <AdminLogs />}
       </div>
 
+      {/* Server Pay modal disabled
       <ServerPayModal />
+*/}
 
       <nav aria-label="Admin navigation" className="fixed inset-x-0 bottom-[max(1rem,env(safe-area-inset-bottom))] z-30 flex justify-center px-3">
         <div className="flex items-center gap-0.5 rounded-full border border-white/10 bg-[#111114]/95 px-1.5 py-2 shadow-[0_12px_40px_rgba(0,0,0,0.5)] backdrop-blur">
