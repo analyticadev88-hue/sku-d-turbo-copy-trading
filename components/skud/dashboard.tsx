@@ -8,6 +8,7 @@ import {
   LifeBuoy,
   LogOut,
   UserRound,
+  Zap,
 } from 'lucide-react'
 import { getBrowserSupabase } from '@/lib/supabase'
 import {
@@ -27,6 +28,16 @@ import { PushAlerts } from './push-alerts'
 import { FundsRecheck } from './funds-recheck'
 
 const DEFAULT_MENTOR_ID = 'SkudTurbo'
+
+// After a restart the terminal takes minutes to relaunch and start
+// heartbeating — keep the button locked so it can't be spam-restarted.
+const RESTART_COOLDOWN_MS = 5 * 60 * 1000
+
+// Status polling: every 15s while connecting/settling, every 5 minutes once
+// the terminal is confirmed connected (the connection itself lives on the
+// host server, so this only refreshes the on-screen label).
+const POLL_INTERVAL_MS = 15_000
+const CONNECTED_POLL_INTERVAL_MS = 5 * 60 * 1000
 
 function firstNameFromEmail(email: string | null) {
   if (!email) return ''
@@ -66,6 +77,9 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
   const [disconnecting, setDisconnecting] = useState(false)
   const [disconnectError, setDisconnectError] = useState<string | null>(null)
   const [userEmail, setUserEmail] = useState<string | null>(null)
+  const [restartBusy, setRestartBusy] = useState(false)
+  const [restartCooldownUntil, setRestartCooldownUntil] = useState<number | null>(null)
+  const [restartMessage, setRestartMessage] = useState<string | null>(null)
   const statusRequestInFlight = useRef(false)
 
   useEffect(() => {
@@ -108,10 +122,27 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
     const account = liveAccount
 
     let active = true
-    let interval: ReturnType<typeof setInterval> | undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let lastState = ''
+    let stopped = false
+
+    function schedule(delay: number) {
+      if (!active || stopped) return
+      timer = setTimeout(tick, delay)
+    }
+    function tick() {
+      if (document.visibilityState === 'visible') {
+        void refreshStatus()
+      } else {
+        schedule(POLL_INTERVAL_MS)
+      }
+    }
 
     async function refreshStatus() {
-      if (statusRequestInFlight.current) return
+      if (statusRequestInFlight.current) {
+        schedule(POLL_INTERVAL_MS)
+        return
+      }
       statusRequestInFlight.current = true
       try {
         const { data: sessionData } = await getBrowserSupabase().auth.getSession()
@@ -128,25 +159,31 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
         const result = await response.json() as Mt5Status & { error?: string }
         if (!response.ok) {
           if (active) setLiveStatus({ message: response.status === 401 ? 'Your session expired. Please sign in again.' : result.error ?? 'Server offline at the moment. Please try again shortly.' })
-          if (response.status === 401 && interval) clearInterval(interval)
-          return
+          if (response.status === 401) {
+            // Session is dead — stop polling until the user signs in again.
+            stopped = true
+            return
+          }
+        } else if (active) {
+          lastState = String(result.state ?? '')
+          setLiveStatus(result)
         }
-        if (active) setLiveStatus(result)
       } catch {
         if (active) setLiveStatus({ message: 'Server offline at the moment. Please try again shortly.' })
       } finally {
         statusRequestInFlight.current = false
+        // A connected terminal stays connected for hours on the host server —
+        // slow the status refresh right down; reconnect fast while anything is
+        // still settling.
+        schedule(lastState === 'connected' ? CONNECTED_POLL_INTERVAL_MS : POLL_INTERVAL_MS)
       }
     }
 
     void refreshStatus()
-    interval = setInterval(() => {
-      if (document.visibilityState === 'visible') void refreshStatus()
-    }, 15_000)
-
     return () => {
       active = false
-      if (interval) clearInterval(interval)
+      stopped = true
+      if (timer) clearTimeout(timer)
     }
   }, [liveAccount])
 
@@ -200,6 +237,35 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
     window.location.assign('/dashboard?login=1')
   }
 
+  async function restartAccount() {
+    const account = liveAccount
+    if (!account) return
+    if ((restartCooldownUntil ?? 0) > Date.now()) return
+    setRestartBusy(true)
+    setRestartMessage(null)
+    // Lock immediately so double-taps and retries can't stack restarts.
+    setRestartCooldownUntil(Date.now() + RESTART_COOLDOWN_MS)
+    try {
+      const { data: sessionData } = await getBrowserSupabase().auth.getSession()
+      const accessToken = sessionData.session?.access_token
+      if (!accessToken) throw new Error('Your session has expired. Please sign in again.')
+      const response = await fetch(`/api/mt5/accounts/${encodeURIComponent(account.login)}/restart`, {
+        method: 'POST',
+        headers: {
+          'x-supabase-access-token': accessToken,
+          'x-session-id': loadClientSessionId() ?? '',
+        },
+      })
+      const result = await response.json().catch(() => null) as { message?: string; error?: string } | null
+      if (!response.ok) throw new Error(result?.error ?? 'We could not restart your account. Please try again shortly.')
+      setRestartMessage('Restarting — this takes a few minutes. Keep the app open; the status updates itself.')
+    } catch (error) {
+      setRestartMessage(error instanceof Error ? error.message : 'We could not restart your account. Please try again shortly.')
+    } finally {
+      setRestartBusy(false)
+    }
+  }
+
   function openAccountDialog() {
     setAccountDialogOpen(true)
   }
@@ -231,6 +297,10 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
           onConnect={openAccountDialog}
           onSignOut={signOut}
           onAccountDetails={() => setAccountSheetOpen(true)}
+          onRestart={() => void restartAccount()}
+          restartBusy={restartBusy}
+          restartCooldownUntil={restartCooldownUntil}
+          restartMessage={restartMessage}
         />
       ) : (
         <ProfileView
@@ -338,6 +408,10 @@ function HomeView({
   onConnect,
   onSignOut,
   onAccountDetails,
+  onRestart,
+  restartBusy,
+  restartCooldownUntil,
+  restartMessage,
 }: {
   preview: boolean
   accountConnected: boolean
@@ -353,6 +427,10 @@ function HomeView({
   onConnect: () => void
   onSignOut: () => void
   onAccountDetails: () => void
+  onRestart: () => void
+  restartBusy: boolean
+  restartCooldownUntil: number | null
+  restartMessage: string | null
 }) {
   return (
     <div className="mx-auto flex w-full max-w-5xl flex-1 flex-col bg-[#0b0b0d]">
@@ -417,6 +495,26 @@ function HomeView({
         )}
         {accountConnected && !preview && statusLabel === 'Paused' && liveAccount && (
           <FundsRecheck account={liveAccount} />
+        )}
+        {accountConnected && !preview && statusLabel === 'Reconnecting…' && liveAccount && (
+          <div className="mt-3 flex flex-wrap items-center gap-2 px-1">
+            <button
+              type="button"
+              onClick={onRestart}
+              disabled={restartBusy || (restartCooldownUntil ?? 0) > Date.now()}
+              className="inline-flex min-h-9 items-center gap-1.5 rounded-sm border border-amber-400/40 px-3 text-[9px] font-extrabold uppercase tracking-[0.08em] text-amber-300 transition-colors hover:border-amber-400/70 hover:text-amber-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-wait disabled:opacity-50"
+            >
+              <Zap className="size-3.5" aria-hidden="true" />
+              {restartBusy
+                ? 'Restarting…'
+                : (restartCooldownUntil ?? 0) > Date.now()
+                  ? `Restarted · wait ${Math.ceil(((restartCooldownUntil ?? 0) - Date.now()) / 60000)}m`
+                  : 'Restart MT5'}
+            </button>
+            {restartMessage && (
+              <p role="status" className="min-w-0 flex-1 basis-full text-[9px] leading-relaxed text-amber-400/90">{restartMessage}</p>
+            )}
+          </div>
         )}
         {accountConnected && disconnectError && (
           <p className="mt-2 px-1 text-[9px] leading-relaxed text-[#e52f49]">{disconnectError}</p>
