@@ -11,6 +11,11 @@ function bridgeConfig() {
   return { base: bridgeUrl.replace(/\/$/, ''), key: bridgeKey }
 }
 
+// A restart leaves the terminal loading for minutes. Reject repeat restarts
+// of the same login within this window (soft limit: per server instance).
+const RESTART_COOLDOWN_MS = 5 * 60 * 1000
+const lastRestartAt = new Map<string, number>()
+
 export async function GET(request: Request) {
   const access = await requireAdmin(request)
   if ('error' in access) return access.error
@@ -83,6 +88,23 @@ export async function POST(request: Request) {
     const login = String(payload.login ?? '').trim()
     if (!/^\d{4,20}$/.test(login)) {
       return jsonError('Enter a valid MT5 login.', 400)
+    }
+    if (payload.action === 'restart') {
+      const nowMs = Date.now()
+      const previousRestartAt = lastRestartAt.get(login) ?? 0
+      if (nowMs - previousRestartAt < RESTART_COOLDOWN_MS) {
+        const retryAfterSec = Math.ceil((RESTART_COOLDOWN_MS - (nowMs - previousRestartAt)) / 1000)
+        return Response.json(
+          { error: `This account was restarted recently. Try again in ${Math.ceil(retryAfterSec / 60)} minutes.`, retryAfterSec },
+          { status: 429, headers: { 'Cache-Control': 'no-store', 'Retry-After': String(retryAfterSec) } },
+        )
+      }
+      lastRestartAt.set(login, nowMs)
+      if (lastRestartAt.size > 10_000) {
+        for (const [key, at] of lastRestartAt) {
+          if (nowMs - at > RESTART_COOLDOWN_MS) lastRestartAt.delete(key)
+        }
+      }
     }
     let response: Response
     try {

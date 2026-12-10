@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { requireApprovedUser } from '@/lib/access-control'
+import { prisma } from '@/lib/prisma'
 
 function tokenMatches(login: string, token: string, bridgeKey: string) {
   const [expiresText, signature, extra] = token.split('.')
@@ -34,8 +35,22 @@ export async function GET(request: Request) {
   const login = url.searchParams.get('login')?.trim() ?? ''
   const authorization = request.headers.get('authorization') ?? ''
   const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : ''
-  if (!/^\d{4,20}$/.test(login) || !tokenMatches(login, token, bridgeKey)) {
-    return Response.json({ error: 'Status token is invalid or expired.' }, { status: 401 })
+  if (!/^\d{4,20}$/.test(login)) {
+    return Response.json({ error: 'Enter a valid MT5 login.' }, { status: 400 })
+  }
+  // The signed token is the fast path, but it expires (issued at connect
+  // time). A signed-in client who owns this login keeps working: they can
+  // always ask for their own account's status and use the restart route
+  // when the terminal itself is wedged.
+  if (!tokenMatches(login, token, bridgeKey)) {
+    const access = await requireApprovedUser(request)
+    if ('error' in access) return access.error
+    const linked = await prisma.mt5Account.findFirst({
+      where: { login, userId: access.user.id },
+    })
+    if (!linked) {
+      return Response.json({ error: 'Status token is invalid or expired.' }, { status: 401 })
+    }
   }
 
   let bridgeResponse: Response

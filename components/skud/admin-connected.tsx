@@ -18,6 +18,10 @@ type ConnectedAccount = {
 
 type AccountListResponse = { accounts?: ConnectedAccount[]; error?: string }
 
+// How long the Restart button stays locked after a press: the terminal takes
+// minutes to relaunch and start heartbeating again.
+const RESTART_COOLDOWN_MS = 5 * 60 * 1000
+
 function heartbeatAge(timestamp: number | null) {
   if (!timestamp || !Number.isFinite(timestamp)) return 'Never'
   const ageSeconds = Math.max(0, Math.floor(Date.now() / 1000 - timestamp))
@@ -35,7 +39,7 @@ export function AdminConnected() {
   const [sweepMessage, setSweepMessage] = useState<{ text: string; error: boolean } | null>(null)
   const [restartDarkBusy, setRestartDarkBusy] = useState(false)
   const [query, setQuery] = useState('')
-  const [rowActions, setRowActions] = useState<Record<string, { busy: 'launch' | 'pause' | 'restart' | null; message: string | null; error: boolean }>>({})
+  const [rowActions, setRowActions] = useState<Record<string, { busy: 'launch' | 'pause' | 'restart' | null; message: string | null; error: boolean; cooldownUntil?: number }>>({})
   const inFlight = useRef(false)
 
   const load = useCallback(async (quiet = false) => {
@@ -112,9 +116,20 @@ export function AdminConnected() {
   }
 
   async function accountAction(login: string, action: 'launch' | 'pause' | 'restart') {
+    if (action === 'restart') {
+      const until = rowActions[login]?.cooldownUntil ?? 0
+      if (until > Date.now()) return
+    }
     setRowActions((current) => ({
       ...current,
-      [login]: { busy: action, message: null, error: false },
+      [login]: {
+        busy: action,
+        message: null,
+        error: false,
+        // A restart leaves the terminal loading for minutes — lock the button
+        // so the account can't be restarted again while it comes up.
+        cooldownUntil: action === 'restart' ? Date.now() + RESTART_COOLDOWN_MS : current[login]?.cooldownUntil,
+      },
     }))
     try {
       const { data: sessionData } = await getBrowserSupabase().auth.getSession()
@@ -136,13 +151,13 @@ export function AdminConnected() {
         : `${detail}The EA reports within ~2 minutes; if the heartbeat stays old, check the slot on the server.`
       setRowActions((current) => ({
         ...current,
-        [login]: { busy: null, message, error: false },
+        [login]: { busy: null, message, error: false, cooldownUntil: current[login]?.cooldownUntil },
       }))
       window.setTimeout(() => void load(true), 4000)
     } catch (error) {
       setRowActions((current) => ({
         ...current,
-        [login]: { busy: null, message: error instanceof Error ? error.message : 'The request failed.', error: true },
+        [login]: { busy: null, message: error instanceof Error ? error.message : 'The request failed.', error: true, cooldownUntil: current[login]?.cooldownUntil },
       }))
     }
   }
@@ -368,12 +383,19 @@ export function AdminConnected() {
                       <button
                         type="button"
                         onClick={() => void accountAction(account.login, 'restart')}
-                        disabled={rowActions[account.login]?.busy != null}
+                        disabled={
+                          rowActions[account.login]?.busy != null ||
+                          (rowActions[account.login]?.cooldownUntil ?? 0) > Date.now()
+                        }
                         aria-label={`Restart MT5 terminal for ${account.login}`}
                         className="inline-flex min-h-9 items-center gap-1.5 rounded-sm border border-amber-400/40 px-3 text-[9px] font-extrabold uppercase tracking-[0.08em] text-amber-300 transition-colors hover:border-amber-400/70 hover:text-amber-200 disabled:cursor-wait disabled:opacity-50"
                       >
                         <Zap className="size-3.5" aria-hidden="true" />
-                        {rowActions[account.login]?.busy === 'restart' ? 'Restarting…' : 'Restart'}
+                        {rowActions[account.login]?.busy === 'restart'
+                          ? 'Restarting…'
+                          : (rowActions[account.login]?.cooldownUntil ?? 0) > Date.now()
+                            ? `Restarted · wait ${Math.ceil(((rowActions[account.login]?.cooldownUntil ?? 0) - Date.now()) / 60000)}m`
+                            : 'Restart'}
                       </button>
                       <button
                         type="button"
