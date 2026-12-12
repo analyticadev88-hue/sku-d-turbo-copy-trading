@@ -120,6 +120,7 @@ export function AdminConnected() {
       const until = rowActions[login]?.cooldownUntil ?? 0
       if (until > Date.now()) return
     }
+    let restartRetryUntil: number | undefined
     setRowActions((current) => ({
       ...current,
       [login]: {
@@ -143,12 +144,18 @@ export function AdminConnected() {
         },
         body: JSON.stringify({ action, login }),
       })
-      const result = await response.json() as { message?: string; error?: string }
+      const result = await response.json() as { message?: string; error?: string; retryAfterSec?: number }
+      if (action === 'restart' && response.status === 429
+        && typeof result.retryAfterSec === 'number' && Number.isFinite(result.retryAfterSec)) {
+        restartRetryUntil = Date.now() + result.retryAfterSec * 1000
+      }
       if (!response.ok) throw new Error(result.error ?? result.message ?? 'The request failed.')
       const detail = typeof result.message === 'string' && result.message ? `${result.message}. ` : ''
       const message = action === 'pause'
         ? 'Paused — skipped by bring-ups; the funds rotation re-checks it automatically.'
-        : `${detail}The EA reports within ~2 minutes; if the heartbeat stays old, check the slot on the server.`
+        : action === 'restart'
+          ? `${detail}Restart accepted; waiting for a fresh EA heartbeat (~2 minutes). If the old heartbeat remains, check the slot on the server.`
+          : `${detail}Terminal launch requested; waiting for a fresh EA heartbeat (~2 minutes).`
       setRowActions((current) => ({
         ...current,
         [login]: { busy: null, message, error: false, cooldownUntil: current[login]?.cooldownUntil },
@@ -157,7 +164,12 @@ export function AdminConnected() {
     } catch (error) {
       setRowActions((current) => ({
         ...current,
-        [login]: { busy: null, message: error instanceof Error ? error.message : 'The request failed.', error: true, cooldownUntil: current[login]?.cooldownUntil },
+        [login]: {
+          busy: null,
+          message: error instanceof Error ? error.message : 'The request failed.',
+          error: true,
+          cooldownUntil: action === 'restart' ? restartRetryUntil : current[login]?.cooldownUntil,
+        },
       }))
     }
   }

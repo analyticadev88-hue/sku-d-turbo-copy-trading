@@ -630,11 +630,32 @@ def _boot_order() -> str:
     return "DESC" if os.environ.get("SKUD_BOOT_ORDER", "").strip().lower() == "desc" else "ASC"
 
 
+def mark_terminal_restarting(login: str, message: str) -> None:
+    """Clear the connected flag until this terminal sends a new heartbeat."""
+    with db_session() as db:
+        db.execute(
+            "UPDATE terminal_status SET connected=0,trading_allowed=0,message=? WHERE login=?",
+            (message, login),
+        )
+
+
+def reset_terminal_statuses_on_boot() -> None:
+    """Require fresh heartbeats after bridge startup without changing last_seen."""
+    with db_session() as db:
+        db.execute(
+            "UPDATE terminal_status SET connected=0,trading_allowed=0,"
+            "message='Bridge restarted; waiting for a fresh EA heartbeat.'"
+        )
+
+
 def reconcile_missing_terminals() -> dict:
     """Launch active accounts whose managed MT5 terminal is not currently running."""
     running = tm.running_logins(ttl=0)
     with db_session() as db:
-        rows = db.execute(f"SELECT * FROM accounts WHERE is_active=1 AND asleep=0 ORDER BY created_at {_boot_order()}").fetchall()
+        rows = db.execute(
+            "SELECT * FROM accounts WHERE is_active=1 AND asleep=0 "
+            f"ORDER BY CASE WHEN role='mentor' THEN 0 ELSE 1 END, created_at {_boot_order()}"
+        ).fetchall()
     results = []
     for row in rows:
         login = row["login"]
@@ -670,7 +691,10 @@ def launch_missing_batch(limit: int) -> dict:
     """
     running = tm.running_logins(ttl=0)
     with db_session() as db:
-        rows = db.execute(f"SELECT * FROM accounts WHERE is_active=1 AND asleep=0 ORDER BY created_at {_boot_order()}").fetchall()
+        rows = db.execute(
+            "SELECT * FROM accounts WHERE is_active=1 AND asleep=0 "
+            f"ORDER BY CASE WHEN role='mentor' THEN 0 ELSE 1 END, created_at {_boot_order()}"
+        ).fetchall()
     results = []
     remaining = 0
     budget = max(1, int(limit))
@@ -848,6 +872,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     (mentor["login"], mentor["password"], mentor["server"], folder_path,
                      mentor["mentor_id"], now, now),
                 )
+        mark_terminal_restarting(
+            mentor["login"], "Mentor terminal restarted; waiting for a fresh EA heartbeat."
+        )
         try:
             launched, message = tm.ensure_terminal({
                 "login": mentor["login"],
@@ -1687,6 +1714,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         (account["login"], account["password"], account["server"], folder_path,
                          account["mentor_id"], account["role"], account["volume_multiplier"], now, now),
                     )
+            mark_terminal_restarting(
+                account["login"], "MT5 terminal restarted; waiting for a fresh EA heartbeat."
+            )
             launch_account = {
                 "login": account["login"],
                 "password": account["password"],
@@ -1756,6 +1786,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 tm.stop_account_terminal(account["folder_path"])
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
                 return self._send(503, {"error": f"Could not stop the MT5 terminal before restarting: {error}"})
+            mark_terminal_restarting(login, "MT5 restarting; waiting for a fresh EA heartbeat.")
             ok, message = _launch_and_verify(account)
             if ok:
                 with db_session() as db:
@@ -2564,6 +2595,9 @@ def restart_dark_terminals(now: float | None = None) -> dict:
         try:
             if login in running:
                 tm.stop_account_terminal(row["folder_path"])
+            mark_terminal_restarting(
+                login, "MT5 restarting; waiting for a fresh EA heartbeat."
+            )
             ok, message = tm.ensure_terminal(dict(row))
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
             ok, message = False, str(error)[:200]
@@ -2765,6 +2799,7 @@ def main() -> None:
         raise SystemExit("Set SKUD_BRIDGE_KEY (32+ characters) before starting.")
     with db_session():
         pass
+    reset_terminal_statuses_on_boot()
     log_dir = _log_dir()
     log_dir.mkdir(parents=True, exist_ok=True)
     file_handler = logging.handlers.TimedRotatingFileHandler(

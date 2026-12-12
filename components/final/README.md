@@ -128,6 +128,13 @@ take effect; use `.\start-bridge.ps1 -RefreshTerminals` to refresh all managed
 terminals. This briefly interrupts EA monitoring, but does not close positions
 held by the broker. Do not add account credentials to the master profile.
 
+On bridge startup, active mentor terminals are brought up before student
+terminals, even when `SKUD_BOOT_ORDER=desc` is set. The bridge clears each
+terminal's connected/trading flags on startup and after a terminal restart,
+while retaining the actual `last_seen` timestamp. Admin status therefore stays
+pending or stale until that terminal's EA sends a new heartbeat; an old
+heartbeat is never presented as a fresh connection.
+
 Before starting a managed terminal that is not already running, the bridge
 replaces the slot's contents with a clean copy of the current master template
 (`terminal_manager.refresh_slot_from_master`). This refreshes MT5 options and

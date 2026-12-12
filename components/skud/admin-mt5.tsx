@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useState } from 'react'
-import { ArrowRight, Eye, EyeOff } from 'lucide-react'
+import { ArrowRight, Eye, EyeOff, RefreshCw } from 'lucide-react'
 import { DERIV_SERVERS } from '@/lib/mt5-servers'
 import { getBrowserSupabase } from '@/lib/supabase'
 import type { AdminTab } from './admin-app'
@@ -65,6 +65,7 @@ export function AdminMt5({ switchTab }: { switchTab: (tab: AdminTab) => void }) 
   const [showPassword, setShowPassword] = useState(false)
   const [server, setServer] = useState(DERIV_SERVERS[0])
   const [busy, setBusy] = useState(false)
+  const [restartBusy, setRestartBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [status, setStatus] = useState<TerminalStatus | null>(null)
   const [accountRow, setAccountRow] = useState<BridgeAccount | null>(null)
@@ -142,12 +143,53 @@ export function AdminMt5({ switchTab }: { switchTab: (tab: AdminTab) => void }) 
       }
       const stored = { login: login.trim(), server }
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(stored))
+      setStatus(null)
+      setAccountRow(null)
       setConnected(stored)
       setPassword('')
     } catch (connectError) {
       setError(connectError instanceof Error ? connectError.message : 'Could not connect the account.')
     } finally {
       setBusy(false)
+    }
+  }
+
+  async function restartTerminal() {
+    if (!connected) return
+    const target = connected
+    setRestartBusy(true)
+    setError(null)
+    try {
+      const { data: sessionData } = await getBrowserSupabase().auth.getSession()
+      const accessToken = sessionData.session?.access_token
+      if (!accessToken) throw new Error('Sign in to continue.')
+      const response = await fetch('/api/admin/bridge', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-supabase-access-token': accessToken,
+        },
+        body: JSON.stringify({ action: 'restart', login: target.login }),
+        cache: 'no-store',
+      })
+      const result = await response.json().catch(() => null) as { error?: string } | null
+      if (!response.ok) throw new Error(result?.error ?? 'Could not restart the MT5 terminal.')
+      setStatus((current) => ({
+        ...current,
+        terminal_connected: false,
+        state: 'disconnected',
+        message: 'MT5 restarted; waiting for a fresh mentor heartbeat.',
+      }))
+      setAccountRow((current) => current ? {
+        ...current,
+        ea_connected: false,
+        message: 'MT5 restarted; waiting for a fresh mentor heartbeat.',
+      } : current)
+      await loadStatus(target.login)
+    } catch (restartError) {
+      setError(restartError instanceof Error ? restartError.message : 'Could not restart the MT5 terminal.')
+    } finally {
+      setRestartBusy(false)
     }
   }
 
@@ -183,15 +225,17 @@ export function AdminMt5({ switchTab }: { switchTab: (tab: AdminTab) => void }) 
   }
 
   const inputClass = 'h-11 w-full rounded-md border border-white/15 bg-[#1a1a1e] px-3 text-sm text-white outline-none focus-visible:border-primary focus-visible:ring-3 focus-visible:ring-ring/50'
-  const isTerminalConnected = Boolean(status?.terminal_connected)
   const balance = Number(status?.balance ?? 0)
   const currency = String(status?.currency ?? '')
 
   const terminalRunning = Boolean(accountRow?.terminal_running)
   const lastSeen = typeof accountRow?.last_seen === 'number' ? accountRow.last_seen : null
-  const heartbeatAge = lastSeen ? formatHeartbeatAge(lastSeen) : null
-  const heartbeatFresh = lastSeen !== null && (Date.now() / 1000 - lastSeen) < 45
+  const heartbeatAge = lastSeen !== null ? formatHeartbeatAge(lastSeen) : null
+  const heartbeatFresh = Boolean(
+    accountRow?.ea_connected && lastSeen !== null && Date.now() / 1000 - lastSeen < 45,
+  )
   const eaConnected = heartbeatFresh
+  const isTerminalConnected = Boolean(status?.terminal_connected && eaConnected)
   const reportedServer = String(status?.reported_server ?? '')
   const expectedServer = String(status?.expected_server ?? connected?.server ?? '')
   const serverMatches = !reportedServer || reportedServer === expectedServer
@@ -288,7 +332,7 @@ export function AdminMt5({ switchTab }: { switchTab: (tab: AdminTab) => void }) 
                 </dd>
               </div>
               <div className="flex items-center justify-between gap-3 py-2.5">
-                <dt className="text-white/50">Student EA heartbeat</dt>
+                <dt className="text-white/50">{role === 'mentor' ? 'Mentor EA heartbeat' : 'Student EA heartbeat'}</dt>
                 <dd className={`font-bold ${statusBadgeClass(eaConnected)}`}>
                   {!accountRow ? '…' : heartbeatAge === null ? 'Never — EA not running' : eaConnected ? `Live · ${heartbeatAge}` : `Stale · ${heartbeatAge}`}
                 </dd>
@@ -328,18 +372,29 @@ export function AdminMt5({ switchTab }: { switchTab: (tab: AdminTab) => void }) 
               </button>
               <button
                 type="button"
+                onClick={() => { void restartTerminal() }}
+                disabled={restartBusy || busy}
+                aria-label="Restart mentor MT5 terminal"
+                className="inline-flex min-h-10 items-center gap-2 rounded-md border border-amber-400/40 px-4 text-xs font-extrabold uppercase tracking-[0.1em] text-amber-300 transition-colors hover:border-amber-400/70 hover:text-amber-200 disabled:cursor-wait disabled:opacity-60"
+              >
+                <RefreshCw className={`size-4 ${restartBusy ? 'animate-spin' : ''}`} aria-hidden="true" />
+                {restartBusy ? 'Restarting…' : 'Restart MT5'}
+              </button>
+              <button
+                type="button"
                 onClick={() => { void disconnect() }}
-                disabled={busy}
+                disabled={busy || restartBusy}
                 className="inline-flex min-h-10 items-center justify-center rounded-md border border-primary/50 px-4 text-xs font-extrabold uppercase tracking-[0.1em] text-primary transition-colors hover:bg-primary/10 disabled:cursor-wait disabled:opacity-60"
               >
                 {busy ? 'Disconnecting…' : 'Disconnect'}
               </button>
             </div>
+            {error && <p role="alert" className="mt-3 text-xs leading-relaxed text-primary">{error}</p>}
           </article>
           <p className="text-[11px] leading-relaxed text-white/40">
-            Refreshes every 5 seconds. A running terminal with a stale heartbeat means the EA inside MT5 is not
-            attached or cannot reach the bridge — restart that terminal from the VPS. A server mismatch means the
-            account should be reconnected with the exact server name.
+            Status and balance refresh every 5 seconds. Restart MT5 here to relaunch the mentor terminal; the
+            heartbeat stays marked stale until the EA sends a new one. A server mismatch means the account should
+            be reconnected with the exact server name.
           </p>
         </div>
       )}

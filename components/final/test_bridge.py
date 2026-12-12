@@ -483,6 +483,48 @@ class BridgeTests(unittest.TestCase):
         stop_managed.assert_called_once_with()
         ensure.assert_called_once()
 
+    def test_reconcile_and_batches_launch_active_mentor_before_students(self):
+        self.provision(login="111111")
+        self.provision(login="222222")
+        self.provision(login="987654", mentor_id="mentor-skud-01", role="mentor")
+        with patch.dict(os.environ, {"SKUD_BOOT_ORDER": "desc"}), \
+             patch.object(bridge.tm, "running_logins", return_value=set()), \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure:
+            reconciled = bridge.reconcile_missing_terminals()
+            batched = bridge.launch_missing_batch(1)
+
+        self.assertEqual(reconciled["results"][0]["login"], "987654")
+        self.assertEqual(ensure.call_args_list[0].args[0]["login"], "987654")
+        self.assertEqual(batched["results"][0]["login"], "987654")
+
+    def test_bridge_boot_marks_heartbeat_disconnected_without_changing_last_seen(self):
+        self.provision()
+        self.request("/v1/terminal/status", "POST", "test-ea-token", {
+            "login": "123456", "connected": True, "trading_allowed": True,
+            "message": "MT5 login successful", "server": "DerivSVG-Server-02",
+            "balance": 500, "currency": "USD", "margin_mode": "hedging",
+        })
+        with bridge.db_session() as db:
+            previous = db.execute(
+                "SELECT last_seen FROM terminal_status WHERE login='123456'"
+            ).fetchone()["last_seen"]
+
+        bridge.reset_terminal_statuses_on_boot()
+
+        status, body = self.request("/v1/status?login=123456", token=BRIDGE_KEY)
+        payload = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["terminal_connected"])
+        self.assertEqual(payload["last_seen"], previous)
+        with bridge.db_session() as db:
+            row = db.execute(
+                "SELECT connected,trading_allowed,message,last_seen FROM terminal_status WHERE login='123456'"
+            ).fetchone()
+        self.assertFalse(row["connected"])
+        self.assertFalse(row["trading_allowed"])
+        self.assertEqual(row["last_seen"], previous)
+        self.assertIn("waiting for a fresh EA heartbeat", row["message"])
+
     def test_manual_reconcile_only_launches_missing_active_accounts(self):
         self.provision("123456")
         self.provision("654321")
@@ -1440,11 +1482,27 @@ class BridgeTests(unittest.TestCase):
 
     def test_reconnect_restarts_terminal_even_with_same_credentials(self):
         self.provision(login="123456")
+        self.request("/v1/terminal/status", "POST", "test-ea-token", {
+            "login": "123456", "connected": True, "trading_allowed": True,
+            "message": "MT5 login successful", "server": "DerivSVG-Server-02",
+            "balance": 500, "currency": "USD", "margin_mode": "hedging",
+        })
+        with bridge.db_session() as db:
+            previous = db.execute(
+                "SELECT last_seen FROM terminal_status WHERE login='123456'"
+            ).fetchone()["last_seen"]
         with patch.object(bridge.tm, "stop_account_terminal") as stop, \
              patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure:
             self.provision(login="123456")
         stop.assert_called_once()
         ensure.assert_called_once()
+        with bridge.db_session() as db:
+            row = db.execute(
+                "SELECT connected,last_seen,message FROM terminal_status WHERE login='123456'"
+            ).fetchone()
+        self.assertFalse(row["connected"])
+        self.assertEqual(row["last_seen"], previous)
+        self.assertIn("waiting for a fresh EA heartbeat", row["message"])
 
     def test_reconcile_leaves_sleeping_accounts_paused(self):
         self.provision(login="111111")
@@ -1481,6 +1539,15 @@ class BridgeTests(unittest.TestCase):
 
     def test_restart_endpoint_stops_then_launches(self):
         self.provision(login="123456")
+        self.request("/v1/terminal/status", "POST", "test-ea-token", {
+            "login": "123456", "connected": True, "trading_allowed": True,
+            "message": "MT5 login successful", "server": "DerivSVG-Server-02",
+            "balance": 500, "currency": "USD", "margin_mode": "hedging",
+        })
+        with bridge.db_session() as db:
+            previous = db.execute(
+                "SELECT last_seen FROM terminal_status WHERE login='123456'"
+            ).fetchone()["last_seen"]
         with bridge.db_session() as db:
             db.execute("UPDATE accounts SET asleep=1 WHERE login='123456'")
         with patch.object(bridge, "LAUNCH_VERIFY_DELAY_SEC", 0), \
@@ -1493,6 +1560,13 @@ class BridgeTests(unittest.TestCase):
         ensure.assert_called_once()
         # An operator restart also wakes a paused account.
         self.assertEqual(self._asleep_flag("123456"), 0)
+        with bridge.db_session() as db:
+            heartbeat = db.execute(
+                "SELECT connected,last_seen,message FROM terminal_status WHERE login='123456'"
+            ).fetchone()
+        self.assertFalse(heartbeat["connected"])
+        self.assertEqual(heartbeat["last_seen"], previous)
+        self.assertIn("waiting for a fresh EA heartbeat", heartbeat["message"])
         self.assertEqual(self.request("/v1/accounts/999999/restart", "POST", BRIDGE_KEY)[0], 404)
 
     def test_pause_endpoint_stops_and_skips_future_bringups(self):
@@ -1611,6 +1685,15 @@ class BridgeTests(unittest.TestCase):
         self.provision(login="111111")
         self.provision(login="222222")
         self._report_balance("111111", 100.0)
+        self._report_balance("222222", 100.0)
+        with bridge.db_session() as db:
+            db.execute(
+                "UPDATE terminal_status SET last_seen=? WHERE login='222222'",
+                (time.time() - bridge.HEARTBEAT_STALE_SEC * 4 - 1,),
+            )
+            previous = db.execute(
+                "SELECT last_seen FROM terminal_status WHERE login='222222'"
+            ).fetchone()["last_seen"]
         with patch.object(bridge.tm, "running_logins", return_value={"111111"}), \
              patch.object(bridge.tm, "stop_account_terminal") as stop, \
              patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure:
@@ -1620,6 +1703,13 @@ class BridgeTests(unittest.TestCase):
         ensure.assert_called_once()
         self.assertEqual(ensure.call_args.args[0]["login"], "222222")
         stop.assert_not_called()
+        with bridge.db_session() as db:
+            heartbeat = db.execute(
+                "SELECT connected,last_seen,message FROM terminal_status WHERE login='222222'"
+            ).fetchone()
+        self.assertFalse(heartbeat["connected"])
+        self.assertEqual(heartbeat["last_seen"], previous)
+        self.assertIn("waiting for a fresh EA heartbeat", heartbeat["message"])
 
     def test_restart_dark_endpoint_requires_auth_and_starts(self):
         self.assertEqual(self.request("/v1/terminals/restart-dark", "POST")[0], 401)

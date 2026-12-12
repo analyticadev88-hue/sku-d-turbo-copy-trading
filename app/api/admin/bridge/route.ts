@@ -89,6 +89,7 @@ export async function POST(request: Request) {
     if (!/^\d{4,20}$/.test(login)) {
       return jsonError('Enter a valid MT5 login.', 400)
     }
+    let restartReservation: number | null = null
     if (payload.action === 'restart') {
       const nowMs = Date.now()
       const previousRestartAt = lastRestartAt.get(login) ?? 0
@@ -100,6 +101,7 @@ export async function POST(request: Request) {
         )
       }
       lastRestartAt.set(login, nowMs)
+      restartReservation = nowMs
       if (lastRestartAt.size > 10_000) {
         for (const [key, at] of lastRestartAt) {
           if (nowMs - at > RESTART_COOLDOWN_MS) lastRestartAt.delete(key)
@@ -115,9 +117,15 @@ export async function POST(request: Request) {
         signal: AbortSignal.timeout(60_000),
       })
     } catch {
+      if (restartReservation !== null && lastRestartAt.get(login) === restartReservation) {
+        lastRestartAt.delete(login)
+      }
       return jsonError('Could not reach the MT5 bridge.', 502)
     }
     const body = await response.json().catch(() => null)
+    if (!response.ok && restartReservation !== null && lastRestartAt.get(login) === restartReservation) {
+      lastRestartAt.delete(login)
+    }
     return Response.json(body ?? { error: 'Invalid response from the MT5 bridge.' }, {
       status: response.status,
       headers: { 'Cache-Control': 'no-store' },
