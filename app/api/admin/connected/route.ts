@@ -44,8 +44,7 @@ export async function GET(request: Request) {
     const seenLogins = new Set<string>()
     const accounts: Record<string, unknown>[] = bridgeBody.accounts
       .filter((account): account is Record<string, unknown> =>
-        Boolean(account) && typeof account === 'object' &&
-        String((account as Record<string, unknown>).role ?? 'student') === 'student',
+        Boolean(account) && typeof account === 'object',
       )
       .map((account) => {
         const login = String(account.login ?? '')
@@ -55,7 +54,7 @@ export async function GET(request: Request) {
         return {
           login,
           server: String(account.server ?? ''),
-          role: 'student',
+          role: String(account.role ?? 'student'),
           is_active: Boolean(account.is_active),
           terminal_running: Boolean(account.terminal_running),
           ea_connected: Boolean(account.ea_connected),

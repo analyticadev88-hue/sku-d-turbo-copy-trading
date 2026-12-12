@@ -6,6 +6,7 @@ import { getBrowserSupabase } from '@/lib/supabase'
 
 type ConnectedAccount = {
   login: string
+  role: string
   state: string
   is_active: boolean
   terminal_running: boolean
@@ -206,11 +207,12 @@ export function AdminConnected() {
   }
 
   const activeAccounts = (accounts ?? []).filter((account) => account.is_active)
-  const totalCount = activeAccounts.length
-  const connectedCount = activeAccounts.filter((account) => account.ea_connected).length
-  const fundedCount = activeAccounts.filter((account) => (account.balance ?? 0) > 0).length
-  const pausedCount = activeAccounts.filter((account) => account.state === 'sleeping').length
-  const notReportingCount = activeAccounts.filter((account) =>
+  const activeClients = activeAccounts.filter((account) => account.role === 'student')
+  const totalCount = activeClients.length
+  const connectedCount = activeClients.filter((account) => account.ea_connected).length
+  const fundedCount = activeClients.filter((account) => (account.balance ?? 0) > 0).length
+  const pausedCount = activeClients.filter((account) => account.state === 'sleeping').length
+  const notReportingCount = activeClients.filter((account) =>
     account.state !== 'sleeping' && !account.ea_connected,
   ).length
 
@@ -224,11 +226,11 @@ export function AdminConnected() {
       <div className="flex items-start justify-between gap-4">
         <div>
           <p className="text-[10px] font-extrabold uppercase tracking-[0.2em] text-muted-foreground">
-            Client terminals
+            MT5 terminals
           </p>
           <h1 className="mt-2 text-xl font-extrabold tracking-normal">Connected</h1>
           <p className="mt-1 text-sm text-white/55">
-            Every client MT5 login with its live balance and heartbeat.
+            Client and admin MT5 logins with their live balance and heartbeat.
           </p>
         </div>
         <div className="flex shrink-0 flex-col items-end gap-2 sm:flex-row">
@@ -292,7 +294,7 @@ export function AdminConnected() {
             </div>
           </div>
           <p className="mt-2 text-[10px] leading-relaxed text-white/40">
-            {totalCount} active MT5 accounts. Connected accounts with funds receive every trade; "Not reporting" means the terminal runs but its EA never checks in — restart it, and if it stays dark, check that slot's MQL5 logs. Paused accounts have no funds and restart automatically when money arrives.
+            {totalCount} active client MT5 accounts. Client counters and controls exclude mentor/admin accounts listed below. Connected client accounts with funds receive every trade; "Not reporting" means the terminal runs but its EA never checks in — restart it, and if it stays dark, check that slot's MQL5 logs. Paused client accounts have no funds and restart automatically when money arrives.
           </p>
         </>
       )}
@@ -331,7 +333,7 @@ export function AdminConnected() {
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             placeholder="Search by MT5 login"
-            aria-label="Search client terminals by MT5 login"
+            aria-label="Search MT5 terminals by login"
             className="min-h-11 w-full rounded-md border border-white/15 bg-[#111114] pl-9 pr-3 text-sm text-white outline-none placeholder:text-white/35 focus-visible:border-primary focus-visible:ring-3 focus-visible:ring-ring/50"
           />
         </div>
@@ -340,17 +342,23 @@ export function AdminConnected() {
       <div className="mt-4 flex flex-col gap-3">
         {trimmedQuery && visibleAccounts.length === 0 && (
           <div className="rounded-xl border border-white/15 bg-[#111114] p-5 text-sm text-white/55">
-            No client terminals match "{query.trim()}".
+            No MT5 terminals match "{query.trim()}".
           </div>
         )}
         {visibleAccounts?.map((account) => {
           const balance = typeof account.balance === 'number' && Number.isFinite(account.balance)
             ? `${account.balance.toFixed(2)} ${account.currency}`.trim()
             : 'Not reported'
+          const roleLabel = account.role === 'student'
+            ? 'Client'
+            : `${account.role.charAt(0).toUpperCase()}${account.role.slice(1)}`
           return (
             <article key={account.login} className="rounded-xl border border-white/15 bg-[#111114] p-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <p className="font-mono text-base font-extrabold text-white">{account.login}</p>
+                <span className="rounded-full border border-white/20 px-2.5 py-1 text-[9px] font-extrabold uppercase tracking-[0.1em] text-white/55">
+                  {roleLabel}
+                </span>
                 {account.state === 'sleeping' && (
                   <span className="rounded-full border border-white/20 px-2.5 py-1 text-[9px] font-extrabold uppercase tracking-[0.1em] text-white/45">
                     Paused
@@ -379,7 +387,7 @@ export function AdminConnected() {
               {account.state === 'login_unverified' && account.message && (
                 <p className="mt-2 text-[10px] leading-relaxed text-primary/90">{account.message}</p>
               )}
-              {account.is_active && (
+              {account.is_active && account.role === 'student' && (
                 <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-white/10 pt-3">
                   {account.state === 'sleeping' ? (
                     <button

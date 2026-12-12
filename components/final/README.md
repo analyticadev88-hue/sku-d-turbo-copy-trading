@@ -237,11 +237,12 @@ Python bridge or PowerShell-only update:
    its configuration changed, restart only its PowerShell window; MT5 terminals
    do not depend on Caddy for their local bridge polling.
 
-The admin app's **Connected** view stores client-to-login ownership in its
-Prisma database. Apply the tracked Prisma migration to the production database
-before deploying that app update. Older bridge accounts will appear as
-unassigned until their client reconnects; their owner cannot be inferred safely
-from the bridge's existing login records.
+The admin app's **Connected** view lists active bridge terminals across roles;
+client-to-login ownership remains stored in its Prisma database. Apply the
+tracked Prisma migration to the production database before deploying that app
+update. Older bridge accounts will appear as unassigned until their client
+reconnects; their owner cannot be inferred safely from the bridge's existing
+login records.
 
 This does not update the EA already loaded by running terminals. If the compiled
 EA, chart template, or MT5 WebRequest settings changed and must take effect in
