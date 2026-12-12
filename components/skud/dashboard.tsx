@@ -7,6 +7,7 @@ import {
   House,
   LifeBuoy,
   LogOut,
+  RefreshCw,
   UserRound,
   Zap,
 } from 'lucide-react'
@@ -32,12 +33,6 @@ const DEFAULT_MENTOR_ID = 'SkudTurbo'
 // After a restart the terminal takes minutes to relaunch and start
 // heartbeating — keep the button locked so it can't be spam-restarted.
 const RESTART_COOLDOWN_MS = 5 * 60 * 1000
-
-// Status polling: every 15s while connecting/settling, every 5 minutes once
-// the terminal is confirmed connected (the connection itself lives on the
-// host server, so this only refreshes the on-screen label).
-const POLL_INTERVAL_MS = 15_000
-const CONNECTED_POLL_INTERVAL_MS = 5 * 60 * 1000
 
 function firstNameFromEmail(email: string | null) {
   if (!email) return ''
@@ -72,6 +67,8 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
   const [mentorId, setMentorId] = useState(preview ? DEFAULT_MENTOR_ID : 'Pending setup')
   const [liveAccount, setLiveAccount] = useState<LiveMt5Account | null>(null)
   const [liveStatus, setLiveStatus] = useState<Mt5Status | null>(null)
+  const [statusRefreshing, setStatusRefreshing] = useState(false)
+  const [statusRefreshError, setStatusRefreshError] = useState<string | null>(null)
   const [accountDialogOpen, setAccountDialogOpen] = useState(false)
   const [accountSheetOpen, setAccountSheetOpen] = useState(false)
   const [disconnecting, setDisconnecting] = useState(false)
@@ -81,6 +78,7 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
   const [restartCooldownUntil, setRestartCooldownUntil] = useState<number | null>(null)
   const [restartMessage, setRestartMessage] = useState<string | null>(null)
   const statusRequestInFlight = useRef(false)
+  const refreshStatusRef = useRef<(() => Promise<void>) | null>(null)
 
   useEffect(() => {
     if (preview) return
@@ -101,7 +99,7 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
     : loginInvalid ? 'Invalid account'
     : liveStatus?.state === 'connected' || hasConfirmedBalance ? 'Connected'
     : liveStatus?.state === 'sleeping' ? 'Paused'
-    : liveStatus?.state === 'disconnected' ? 'Reconnecting…'
+    : liveStatus?.state === 'disconnected' || liveStatus?.state === 'not_confirmed' ? 'Reconnecting…'
     : 'Checking…'
   const statusColor = statusLabel === 'Connected' ? 'text-[#4bb543]'
     : statusLabel === 'Invalid account' ? 'text-[#e52f49]'
@@ -122,28 +120,12 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
     const account = liveAccount
 
     let active = true
-    let timer: ReturnType<typeof setTimeout> | undefined
-    let lastState = ''
     let stopped = false
 
-    function schedule(delay: number) {
-      if (!active || stopped) return
-      timer = setTimeout(tick, delay)
-    }
-    function tick() {
-      if (document.visibilityState === 'visible') {
-        void refreshStatus()
-      } else {
-        schedule(POLL_INTERVAL_MS)
-      }
-    }
-
     async function refreshStatus() {
-      if (statusRequestInFlight.current) {
-        schedule(POLL_INTERVAL_MS)
-        return
-      }
+      if (!active || stopped || statusRequestInFlight.current) return
       statusRequestInFlight.current = true
+      setStatusRefreshing(true)
       try {
         const { data: sessionData } = await getBrowserSupabase().auth.getSession()
         const accessToken = sessionData.session?.access_token
@@ -158,32 +140,37 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
         })
         const result = await response.json() as Mt5Status & { error?: string }
         if (!response.ok) {
-          if (active) setLiveStatus({ message: response.status === 401 ? 'Your session expired. Please sign in again.' : result.error ?? 'Server offline at the moment. Please try again shortly.' })
+          if (active) {
+            setStatusRefreshError(response.status === 401
+              ? 'Your session expired. Please sign in again.'
+              : result.error ?? 'Server offline at the moment. Please try again shortly.')
+          }
           if (response.status === 401) {
-            // Session is dead — stop polling until the user signs in again.
             stopped = true
             return
           }
         } else if (active) {
-          lastState = String(result.state ?? '')
           setLiveStatus(result)
+          setStatusRefreshError(null)
         }
-      } catch {
-        if (active) setLiveStatus({ message: 'Server offline at the moment. Please try again shortly.' })
+      } catch (error) {
+        if (active) {
+          setStatusRefreshError(error instanceof Error
+            ? error.message
+            : 'Server offline at the moment. Please try again shortly.')
+        }
       } finally {
         statusRequestInFlight.current = false
-        // A connected terminal stays connected for hours on the host server —
-        // slow the status refresh right down; reconnect fast while anything is
-        // still settling.
-        schedule(lastState === 'connected' ? CONNECTED_POLL_INTERVAL_MS : POLL_INTERVAL_MS)
+        if (active) setStatusRefreshing(false)
       }
     }
 
+    refreshStatusRef.current = refreshStatus
     void refreshStatus()
     return () => {
       active = false
       stopped = true
-      if (timer) clearTimeout(timer)
+      if (refreshStatusRef.current === refreshStatus) refreshStatusRef.current = null
     }
   }, [liveAccount])
 
@@ -260,6 +247,7 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
       if (!response.ok) throw new Error(result?.error ?? 'We could not restart your account. Please try again shortly.')
       setRestartMessage('Restarting — this takes a few minutes. Keep the app open; the status updates itself.')
     } catch (error) {
+      setRestartCooldownUntil(null)
       setRestartMessage(error instanceof Error ? error.message : 'We could not restart your account. Please try again shortly.')
     } finally {
       setRestartBusy(false)
@@ -294,9 +282,12 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
           disconnectError={disconnectError}
           statusLabel={statusLabel}
           statusColor={statusColor}
+          statusRefreshing={statusRefreshing}
+          statusRefreshError={statusRefreshError}
           onConnect={openAccountDialog}
           onSignOut={signOut}
           onAccountDetails={() => setAccountSheetOpen(true)}
+          onRefreshStatus={() => { void refreshStatusRef.current?.() }}
           onRestart={() => void restartAccount()}
           restartBusy={restartBusy}
           restartCooldownUntil={restartCooldownUntil}
@@ -405,9 +396,12 @@ function HomeView({
   disconnectError,
   statusLabel,
   statusColor,
+  statusRefreshing,
+  statusRefreshError,
   onConnect,
   onSignOut,
   onAccountDetails,
+  onRefreshStatus,
   onRestart,
   restartBusy,
   restartCooldownUntil,
@@ -424,9 +418,12 @@ function HomeView({
   disconnectError: string | null
   statusLabel: string
   statusColor: string
+  statusRefreshing: boolean
+  statusRefreshError: string | null
   onConnect: () => void
   onSignOut: () => void
   onAccountDetails: () => void
+  onRefreshStatus: () => void
   onRestart: () => void
   restartBusy: boolean
   restartCooldownUntil: number | null
@@ -478,7 +475,21 @@ function HomeView({
                   </p>
                 )}
               </div>
-              {preview && <span className="pb-1 text-[8px] font-bold uppercase tracking-[0.1em] text-white/35">Sample</span>}
+              <div className="flex items-center gap-3">
+                {liveAccount && !preview && (
+                  <button
+                    type="button"
+                    onClick={onRefreshStatus}
+                    disabled={statusRefreshing}
+                    aria-label="Refresh MT5 status"
+                    title="Refresh account status"
+                    className="inline-flex size-9 items-center justify-center rounded-full border border-white/15 text-white/70 transition-colors hover:border-white/35 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-wait disabled:opacity-50"
+                  >
+                    <RefreshCw className={`size-4 ${statusRefreshing ? 'animate-spin' : ''}`} aria-hidden="true" />
+                  </button>
+                )}
+                {preview && <span className="pb-1 text-[8px] font-bold uppercase tracking-[0.1em] text-white/35">Sample</span>}
+              </div>
             </div>
           )}
           <div className="flex min-h-[58px] items-center justify-between gap-3">
@@ -490,8 +501,10 @@ function HomeView({
           </div>
         </div>
         {accountConnected && (preview || statusLabel === 'Connected') && <p className="mt-3 px-1 text-[9px] leading-relaxed text-white/40">{preview ? 'Preview account details only. Not connected to a broker.' : 'MT5 connected'}</p>}
-        {accountConnected && !preview && statusLabel !== 'Connected' && liveStatus?.message && (
-          <p className={`mt-2 px-1 text-[9px] leading-relaxed ${statusLabel === 'Invalid account' ? 'text-[#e52f49]' : 'text-amber-400/90'}`}>{liveStatus.message}</p>
+        {accountConnected && !preview && (statusRefreshError || (statusLabel !== 'Connected' && liveStatus?.message)) && (
+          <p role={statusRefreshError ? 'status' : undefined} className={`mt-2 px-1 text-[9px] leading-relaxed ${statusLabel === 'Invalid account' ? 'text-[#e52f49]' : 'text-amber-400/90'}`}>
+            {statusRefreshError ?? liveStatus?.message}
+          </p>
         )}
         {accountConnected && !preview && statusLabel === 'Paused' && liveAccount && (
           <FundsRecheck account={liveAccount} />

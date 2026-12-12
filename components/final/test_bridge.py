@@ -73,6 +73,7 @@ class BridgeTests(unittest.TestCase):
 
     def setUp(self):
         self.mentor_token = ""
+        self.fake_running.clear()
         with bridge.db_session() as db:
             db.execute("DELETE FROM orders")
             db.execute("DELETE FROM batches")
@@ -187,7 +188,8 @@ class BridgeTests(unittest.TestCase):
                                       {"login": "999999", "orders": [order]},
                                       {"Idempotency-Key": "unknown-login-01"})[0], 409)
         self.provision(login="555555")
-        self.request("/v1/accounts/555555/deactivate", "POST", BRIDGE_KEY)
+        with patch.object(bridge.tm, "stop_account_terminal"):
+            self.request("/v1/accounts/555555/deactivate", "POST", BRIDGE_KEY)
         self.assertEqual(self.request("/v1/commands/next?login=555555", token="test-ea-token")[0], 403)
         self.assertEqual(self.request("/v1/orders", "POST", BRIDGE_KEY,
                                       {"login": "555555", "orders": [order]},
@@ -231,6 +233,80 @@ class BridgeTests(unittest.TestCase):
              patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure:
             bridge.reconcile_on_boot(force_refresh=True)
         stop_managed.assert_called_once_with()
+        ensure.assert_called_once()
+
+    def test_reconcile_prioritizes_accounts_with_queued_trades(self):
+        self.provision(login="111111")
+        self.provision(login="222222")
+        with bridge.db_session() as db:
+            db.execute(
+                "INSERT INTO orders(id,login,symbol,order_type,volume,entry_price,tp_enabled,tp_distance,"
+                "status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                ("queued-order", "222222", "EURUSD", "MARKET_BUY", 0.1, 0, 0, 0, "queued", 1, 1),
+            )
+        launch_order = []
+        with patch.object(bridge.tm, "running_logins", return_value=set()), \
+             patch.object(bridge.tm, "ensure_terminal", side_effect=lambda account: (
+                 launch_order.append(account["login"]) or (True, "launched")
+             )):
+            bridge.reconcile_on_boot()
+        self.assertEqual(launch_order, ["222222", "111111"])
+
+    def test_boot_reset_marks_stale_and_preserves_last_heartbeat_time(self):
+        self.provision()
+        self.request("/v1/terminal/status", "POST", "test-ea-token", {
+            "login": "123456", "connected": True, "message": "MT5 login successful",
+            "server": "DerivSVG-Server-02",
+        })
+        with bridge.db_session() as db:
+            previous = db.execute(
+                "SELECT last_seen FROM terminal_status WHERE login='123456'"
+            ).fetchone()["last_seen"]
+        bridge.reset_terminal_statuses_on_boot()
+        with bridge.db_session() as db:
+            current = db.execute(
+                "SELECT connected,last_seen,message FROM terminal_status WHERE login='123456'"
+            ).fetchone()
+        self.assertFalse(current["connected"])
+        self.assertEqual(current["last_seen"], previous)
+        self.assertIn("waiting for a fresh EA heartbeat", current["message"])
+
+    def test_restart_stops_then_relaunches_and_preserves_last_heartbeat_time(self):
+        self.provision()
+        self.request("/v1/terminal/status", "POST", "test-ea-token", {
+            "login": "123456", "connected": True, "message": "MT5 login successful",
+            "server": "DerivSVG-Server-02",
+        })
+        with bridge.db_session() as db:
+            previous = db.execute(
+                "SELECT last_seen FROM terminal_status WHERE login='123456'"
+            ).fetchone()["last_seen"]
+            folder = db.execute(
+                "SELECT folder_path FROM accounts WHERE login='123456'"
+            ).fetchone()["folder_path"]
+        actions = []
+        with patch.object(bridge.tm, "stop_account_terminal", side_effect=lambda path: actions.append(("stop", path))), \
+             patch.object(bridge.tm, "ensure_terminal", side_effect=lambda account: (
+                 actions.append(("launch", account["login"])) or (True, "launched")
+             )):
+            status, body = self.request("/v1/accounts/123456/restart", "POST", BRIDGE_KEY)
+        self.assertEqual(status, 200)
+        self.assertEqual(actions, [("stop", folder), ("launch", "123456")])
+        self.assertTrue(json.loads(body)["launched"])
+        with bridge.db_session() as db:
+            current = db.execute(
+                "SELECT connected,last_seen,message FROM terminal_status WHERE login='123456'"
+            ).fetchone()
+        self.assertFalse(current["connected"])
+        self.assertEqual(current["last_seen"], previous)
+        self.assertIn("waiting for a fresh EA heartbeat", current["message"])
+
+    def test_launch_endpoint_supports_manual_account_recheck(self):
+        self.provision()
+        with patch.object(bridge.tm, "ensure_terminal", return_value=(True, "already running")) as ensure:
+            status, body = self.request("/v1/accounts/123456/launch", "POST", BRIDGE_KEY)
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["launched"])
         ensure.assert_called_once()
 
     def test_chart_token_sync_rewrites_utf16_and_utf8_bom_profiles(self):
@@ -539,7 +615,8 @@ class BridgeTests(unittest.TestCase):
     def test_prices_default_to_active_accounts_only(self):
         self.provision(login="123456")
         self.provision(login="654321")
-        self.request("/v1/accounts/654321/deactivate", "POST", BRIDGE_KEY)
+        with patch.object(bridge.tm, "stop_account_terminal"):
+            self.request("/v1/accounts/654321/deactivate", "POST", BRIDGE_KEY)
         self.request("/v1/prices", "POST", "test-ea-token",
                      {"login": "654321", "ticks": [{"symbol": "R_10", "bid": 1, "ask": 2}]})
         self.request("/v1/prices", "POST", "test-ea-token",

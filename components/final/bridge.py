@@ -473,7 +473,13 @@ def reconcile_on_boot(force_refresh: bool = False) -> None:
         tm.stop_managed_terminals()
     running = tm.running_logins(ttl=0)
     with db_session() as db:
-        rows = db.execute("SELECT * FROM accounts WHERE is_active=1").fetchall()
+        rows = db.execute(
+            "SELECT * FROM accounts WHERE is_active=1 "
+            "ORDER BY CASE WHEN "
+            "EXISTS (SELECT 1 FROM orders WHERE orders.login=accounts.login AND orders.status='queued') "
+            "OR EXISTS (SELECT 1 FROM closes WHERE closes.login=accounts.login AND closes.status='queued') "
+            "THEN 0 ELSE 1 END, created_at, login"
+        ).fetchall()
     for row in rows:
         if row["login"] in running:
             print(f"[reconcile] {row['login']} already running")
@@ -481,6 +487,24 @@ def reconcile_on_boot(force_refresh: bool = False) -> None:
         ok, message = tm.ensure_terminal(dict(row))
         state = "OK" if ok else "FAILED"
         print(f"[reconcile] {row['login']} -> {state}: {message}")
+
+
+def reset_terminal_statuses_on_boot() -> None:
+    """Require a fresh EA heartbeat after bridge startup without falsifying last_seen."""
+    with db_session() as db:
+        db.execute(
+            "UPDATE terminal_status SET connected=0,"
+            "message='Bridge restarted; waiting for a fresh EA heartbeat.'"
+        )
+
+
+def mark_terminal_disconnected(login: str, message: str) -> None:
+    """Mark a terminal unavailable while preserving the timestamp of its last heartbeat."""
+    with db_session() as db:
+        db.execute(
+            "UPDATE terminal_status SET connected=0,message=? WHERE login=?",
+            (message, login),
+        )
 
 
 class BridgeHandler(BaseHTTPRequestHandler):
@@ -914,6 +938,41 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     (time.time(), match.group(1)),
                 )
             return self._send(200, {"status": "deactivated", "login": match.group(1), "terminal_stopped": True})
+        match = re.fullmatch(r"/v1/accounts/(\d{4,20})/launch", parsed.path)
+        if match:
+            if not client_authed(self.headers.get("Authorization", "")):
+                return self._send(401, {"error": "Unauthorized"})
+            with db_session() as db:
+                account = db.execute(
+                    "SELECT * FROM accounts WHERE login=? AND is_active=1", (match.group(1),)
+                ).fetchone()
+            if not account:
+                return self._send(404, {"error": "Unknown or inactive account."})
+            launched, message = tm.ensure_terminal(dict(account))
+            if not launched:
+                return self._send(503, {"error": message})
+            return self._send(200, {"login": match.group(1), "launched": True, "message": message})
+        match = re.fullmatch(r"/v1/accounts/(\d{4,20})/restart", parsed.path)
+        if match:
+            if not client_authed(self.headers.get("Authorization", "")):
+                return self._send(401, {"error": "Unauthorized"})
+            login = match.group(1)
+            with db_session() as db:
+                account = db.execute(
+                    "SELECT * FROM accounts WHERE login=? AND is_active=1", (login,)
+                ).fetchone()
+            if not account:
+                return self._send(404, {"error": "Unknown or inactive account."})
+            try:
+                tm.stop_account_terminal(account["folder_path"])
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+                return self._send(503, {"error": f"Could not stop the MT5 terminal: {error}"})
+            mark_terminal_disconnected(login, "MT5 restarting; waiting for a fresh EA heartbeat.")
+            launched, message = tm.ensure_terminal(dict(account))
+            if not launched:
+                mark_terminal_disconnected(login, f"MT5 restart failed: {message}")
+                return self._send(503, {"error": message})
+            return self._send(200, {"login": login, "launched": True, "message": message})
         if parsed.path == "/v1/orders":
             if not client_authed(self.headers.get("Authorization", "")):
                 return self._send(401, {"error": "Unauthorized"})
@@ -1157,6 +1216,7 @@ def main() -> None:
         raise SystemExit("Set SKUD_BRIDGE_KEY (32+ characters) before starting.")
     with db_session():
         pass
+    reset_terminal_statuses_on_boot()
     if os.environ.get("SKUD_RECONCILE_ON_BOOT", "1") == "1":
         reconcile_on_boot()
     host = os.environ.get("SKUD_HOST", "127.0.0.1")
