@@ -72,7 +72,7 @@ export function AdminConnected() {
     void load()
     const interval = setInterval(() => {
       if (document.visibilityState === 'visible') void load(true)
-    }, 30_000)
+    }, 15_000)
     return () => clearInterval(interval)
   }, [load])
 
@@ -301,7 +301,7 @@ export function AdminConnected() {
 
       {lastLoadedAt && (
         <p className="mt-3 text-right text-[10px] text-white/40">
-          Refreshed {new Date(lastLoadedAt).toLocaleTimeString()} · automatic refresh every 30 seconds
+          Refreshed {new Date(lastLoadedAt).toLocaleTimeString()} · automatic refresh every 15 seconds
         </p>
       )}
 
