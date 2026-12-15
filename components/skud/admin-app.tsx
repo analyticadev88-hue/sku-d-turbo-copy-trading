@@ -3,22 +3,24 @@
 import { useState } from 'react'
 import { useEffect } from 'react'
 import Link from 'next/link'
-import { Activity, Cable, Download, LineChart, ReceiptText, ScrollText, Share, Users } from 'lucide-react'
+import { Activity, Cable, CreditCard, Download, LineChart, ReceiptText, ScrollText, Share, Users } from 'lucide-react'
 import { getBrowserSupabase } from '@/lib/supabase'
 import { DerivMark } from './deriv-logo'
 import { AdminClients } from './admin-clients'
 import { AdminConnected } from './admin-connected'
 import { AdminLogs } from './admin-logs'
 import { AdminMt5 } from './admin-mt5'
+import { AdminSubscriptions } from './admin-subscriptions'
 import { AdminTrade } from './admin-trade'
 import { AdminTrades } from './admin-trades'
 import { ServerPayModal } from './server-pay-modal'
 
-export type AdminTab = 'home' | 'clients' | 'mt5' | 'connected' | 'trades' | 'logs'
+export type AdminTab = 'home' | 'clients' | 'subscriptions' | 'mt5' | 'connected' | 'trades' | 'logs'
 
 const TABS: { id: AdminTab; label: string; icon: typeof LineChart }[] = [
   { id: 'home', label: 'Home', icon: LineChart },
   { id: 'clients', label: 'Clients', icon: Users },
+  { id: 'subscriptions', label: 'Subs', icon: CreditCard },
   { id: 'mt5', label: 'MT5', icon: Cable },
   { id: 'connected', label: 'Connected', icon: Activity },
   { id: 'trades', label: 'Trades', icon: ReceiptText },
@@ -156,6 +158,7 @@ export function AdminApp() {
       <div className="mx-auto w-full max-w-6xl flex-1 overflow-y-auto overscroll-contain px-5 pb-[calc(7rem+env(safe-area-inset-bottom))] pt-4 sm:px-8 sm:pt-6">
         {tab === 'home' && <AdminTrade switchTab={setTab} />}
         {tab === 'clients' && <AdminClients />}
+        {tab === 'subscriptions' && <AdminSubscriptions />}
         {tab === 'mt5' && <AdminMt5 switchTab={setTab} />}
         {tab === 'connected' && <AdminConnected />}
         {tab === 'trades' && <AdminTrades />}
@@ -165,7 +168,7 @@ export function AdminApp() {
       <ServerPayModal />
 
       <nav aria-label="Admin navigation" className="fixed inset-x-0 bottom-[max(1rem,env(safe-area-inset-bottom))] z-30 flex justify-center px-3">
-        <div className="flex items-center gap-0.5 rounded-full border border-white/10 bg-[#111114]/95 px-1.5 py-2 shadow-[0_12px_40px_rgba(0,0,0,0.5)] backdrop-blur">
+        <div className="flex w-max max-w-full items-center gap-0.5 overflow-x-auto rounded-full border border-white/10 bg-[#111114]/95 px-1.5 py-2 shadow-[0_12px_40px_rgba(0,0,0,0.5)] backdrop-blur">
           {TABS.map(({ id, label, icon: Icon }) => (
             <button
               key={id}

@@ -5,6 +5,27 @@ function jsonError(error: string, status: number) {
   return Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } })
 }
 
+async function getActiveStudentLogins(base: string, bridgeKey: string) {
+  const response = await fetch(`${base}/v1/accounts`, {
+    headers: { Authorization: `Bearer ${bridgeKey}` },
+    cache: 'no-store',
+    signal: AbortSignal.timeout(10_000),
+  })
+  const body = await response.json().catch(() => null) as { accounts?: unknown } | null
+  if (!response.ok || !Array.isArray(body?.accounts)) {
+    throw new Error('The MT5 bridge could not load connected accounts.')
+  }
+  return new Set(
+    body.accounts
+      .filter((account): account is Record<string, unknown> =>
+        Boolean(account) && typeof account === 'object' &&
+        Boolean((account as Record<string, unknown>).is_active) &&
+        String((account as Record<string, unknown>).role ?? 'student') === 'student',
+      )
+      .map((account) => String(account.login ?? '')),
+  )
+}
+
 // Manual sweep behind the admin "Check expiries" button: deactivate every
 // bridge account whose owner no longer has an active subscription, so expired
 // clients stop copying and their terminal slots are freed for new clients.
@@ -23,28 +44,9 @@ export async function POST(request: Request) {
 
   let activeLogins: Set<string>
   try {
-    const bridgeResponse = await fetch(`${base}/v1/accounts`, {
-      headers: { Authorization: `Bearer ${bridgeKey}` },
-      cache: 'no-store',
-      signal: AbortSignal.timeout(10_000),
-    })
-    const bridgeBody = await bridgeResponse.json().catch(() => null) as
-      | { accounts?: unknown }
-      | null
-    if (!bridgeResponse.ok || !Array.isArray(bridgeBody?.accounts)) {
-      return jsonError('The MT5 bridge could not load connected accounts.', 502)
-    }
-    activeLogins = new Set(
-      bridgeBody.accounts
-        .filter((account): account is Record<string, unknown> =>
-          Boolean(account) && typeof account === 'object' &&
-          Boolean((account as Record<string, unknown>).is_active) &&
-          String((account as Record<string, unknown>).role ?? 'student') === 'student',
-        )
-        .map((account) => String(account.login ?? '')),
-    )
-  } catch {
-    return jsonError('Could not reach the MT5 bridge.', 502)
+    activeLogins = await getActiveStudentLogins(base, bridgeKey)
+  } catch (error) {
+    return jsonError(error instanceof Error ? error.message : 'Could not reach the MT5 bridge.', 502)
   }
 
   let expiredLinks: { login: string; user: { email: string } }[]
@@ -91,8 +93,26 @@ export async function POST(request: Request) {
     }
   }
 
+  let verified = false
+  let verificationError: string | undefined
+  try {
+    const remainingActiveLogins = await getActiveStudentLogins(base, bridgeKey)
+    verified = true
+    for (const link of expired) {
+      if (remainingActiveLogins.has(link.login) && !failed.some((item) => item.login === link.login)) {
+        failed.push({
+          login: link.login,
+          email: link.user.email,
+          error: 'The bridge still reports this expired account as active after deactivation.',
+        })
+      }
+    }
+  } catch (error) {
+    verificationError = error instanceof Error ? error.message : 'Could not verify bridge account status.'
+  }
+
   return Response.json(
-    { checked: expiredLinks.length, activeOnBridge: expired.length, deactivated, failed },
+    { checked: expiredLinks.length, activeOnBridge: expired.length, deactivated, failed, verified, verificationError },
     { headers: { 'Cache-Control': 'no-store' } },
   )
 }
