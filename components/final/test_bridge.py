@@ -456,6 +456,78 @@ class BridgeTests(unittest.TestCase):
         account = json.loads(accounts_body)["accounts"][0]
         self.assertFalse(account["is_active"])
 
+    def test_repeated_deactivate_does_not_stop_terminal_twice(self):
+        self.provision()
+        with patch.object(bridge.tm, "stop_account_terminal") as stop_terminal, \
+                patch.object(bridge.tm, "clear_account_charts") as clear_charts:
+            first_status, first_body = self.request("/v1/accounts/123456/deactivate", "POST", BRIDGE_KEY)
+            second_status, second_body = self.request("/v1/accounts/123456/deactivate", "POST", BRIDGE_KEY)
+
+        self.assertEqual(first_status, 200)
+        self.assertTrue(json.loads(first_body)["terminal_stopped"])
+        self.assertEqual(second_status, 200)
+        second_response = json.loads(second_body)
+        self.assertFalse(second_response["terminal_stopped"])
+        self.assertTrue(second_response["already_deactivated"])
+        stop_terminal.assert_called_once()
+        clear_charts.assert_called_once()
+
+    def test_concurrent_deactivate_stops_terminal_once(self):
+        self.provision()
+        stop_started = threading.Event()
+        release_stop = threading.Event()
+        second_lock_requested = threading.Event()
+        second_stop_started = threading.Event()
+        lock_call_count = 0
+        stop_call_count = 0
+        count_lock = threading.Lock()
+        responses = []
+        original_lock = bridge._deactivation_lock
+
+        def tracked_lock(login):
+            nonlocal lock_call_count
+            with count_lock:
+                lock_call_count += 1
+                if lock_call_count == 2:
+                    second_lock_requested.set()
+            return original_lock(login)
+
+        def stop_terminal(_folder_path):
+            nonlocal stop_call_count
+            with count_lock:
+                stop_call_count += 1
+                call_number = stop_call_count
+                if call_number == 1:
+                    stop_started.set()
+                else:
+                    second_stop_started.set()
+            if call_number == 1:
+                release_stop.wait(timeout=5)
+
+        def deactivate():
+            responses.append(self.request("/v1/accounts/123456/deactivate", "POST", BRIDGE_KEY)[0])
+
+        first_request = threading.Thread(target=deactivate)
+        second_request = threading.Thread(target=deactivate)
+        with patch.object(bridge, "_deactivation_lock", side_effect=tracked_lock), \
+                patch.object(bridge.tm, "stop_account_terminal", side_effect=stop_terminal), \
+                patch.object(bridge.tm, "clear_account_charts"):
+            first_request.start()
+            self.assertTrue(stop_started.wait(timeout=2))
+            try:
+                second_request.start()
+                self.assertTrue(second_lock_requested.wait(timeout=2))
+                self.assertFalse(second_stop_started.wait(timeout=0.1))
+            finally:
+                release_stop.set()
+                first_request.join(timeout=3)
+                second_request.join(timeout=3)
+
+        self.assertFalse(first_request.is_alive())
+        self.assertFalse(second_request.is_alive())
+        self.assertCountEqual(responses, [200, 200])
+        self.assertEqual(stop_call_count, 1)
+
     def test_deactivate_does_not_mark_account_inactive_if_terminal_wont_stop(self):
         self.provision()
         with patch.object(bridge.tm, "stop_account_terminal", side_effect=RuntimeError("still running")):

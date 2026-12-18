@@ -71,6 +71,17 @@ ZERO_BALANCE_PATROL_INTERVAL = float(os.environ.get("SKUD_ZERO_BALANCE_PATROL_IN
 ZERO_BALANCE_CHECK_INTERVAL = float(os.environ.get("SKUD_ZERO_BALANCE_CHECK_INTERVAL", "3600"))
 _DB_INIT_LOCK = threading.Lock()
 _INITIALIZED_DB_PATHS: set[str] = set()
+_DEACTIVATION_LOCKS = {}
+_DEACTIVATION_LOCKS_GUARD = threading.Lock()
+
+
+def _deactivation_lock(login: str):
+    with _DEACTIVATION_LOCKS_GUARD:
+        lock = _DEACTIVATION_LOCKS.get(login)
+        if lock is None:
+            lock = threading.Lock()
+            _DEACTIVATION_LOCKS[login] = lock
+        return lock
 
 
 def _initialize_db(path: Path) -> sqlite3.Connection:
@@ -1799,25 +1810,34 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if match:
             if not client_authed(self.headers.get("Authorization", "")):
                 return self._send(401, {"error": "Unauthorized"})
-            with db_session() as db:
-                account = db.execute(
-                    "SELECT folder_path,is_active FROM accounts WHERE login=?", (match.group(1),)
-                ).fetchone()
-            if not account:
-                return self._send(404, {"error": "Unknown account."})
-            try:
-                tm.stop_account_terminal(account["folder_path"])
-            except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
-                return self._send(503, {"error": f"Could not stop this account's MT5 terminal: {error}"})
-            tm.clear_account_charts(account["folder_path"])
-            with db_session() as db:
-                db.execute(
-                    "UPDATE accounts SET is_active=0,updated_at=? WHERE login=?",
-                    (time.time(), match.group(1)),
-                )
-            LOG.info("Login %s deactivated by the client — terminal stopped, excluded from the copy fleet.",
-                     match.group(1))
-            return self._send(200, {"status": "deactivated", "login": match.group(1), "terminal_stopped": True})
+            login = match.group(1)
+            with _deactivation_lock(login):
+                with db_session() as db:
+                    account = db.execute(
+                        "SELECT folder_path,is_active FROM accounts WHERE login=?", (login,)
+                    ).fetchone()
+                if not account:
+                    return self._send(404, {"error": "Unknown account."})
+                if not account["is_active"]:
+                    return self._send(200, {
+                        "status": "deactivated",
+                        "login": login,
+                        "terminal_stopped": False,
+                        "already_deactivated": True,
+                    })
+                try:
+                    tm.stop_account_terminal(account["folder_path"])
+                except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+                    return self._send(503, {"error": f"Could not stop this account's MT5 terminal: {error}"})
+                tm.clear_account_charts(account["folder_path"])
+                with db_session() as db:
+                    db.execute(
+                        "UPDATE accounts SET is_active=0,updated_at=? WHERE login=?",
+                        (time.time(), login),
+                    )
+                LOG.info("Login %s deactivated by the client — terminal stopped, excluded from the copy fleet.",
+                         login)
+                return self._send(200, {"status": "deactivated", "login": login, "terminal_stopped": True})
         match = re.fullmatch(r"/v1/accounts/(\d{4,20})/pause", parsed.path)
         if match:
             if not client_authed(self.headers.get("Authorization", "")):
