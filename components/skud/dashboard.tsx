@@ -74,6 +74,7 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
   const [disconnecting, setDisconnecting] = useState(false)
   const [disconnectError, setDisconnectError] = useState<string | null>(null)
   const [userEmail, setUserEmail] = useState<string | null>(null)
+  const [username, setUsername] = useState('')
   const [restartBusy, setRestartBusy] = useState(false)
   const [restartCooldownUntil, setRestartCooldownUntil] = useState<number | null>(null)
   const [restartMessage, setRestartMessage] = useState<string | null>(null)
@@ -84,13 +85,17 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
     if (preview) return
     let active = true
     getBrowserSupabase().auth.getUser().then(({ data }) => {
-      if (active) setUserEmail(data.user?.email ?? null)
+      if (active) {
+        setUserEmail(data.user?.email ?? null)
+        const savedUsername = data.user?.user_metadata?.username
+        setUsername(typeof savedUsername === 'string' ? savedUsername : '')
+      }
     }).catch(() => {})
     return () => { active = false }
   }, [preview])
 
   const greeting = greetingForHour(new Date().getHours())
-  const firstName = preview ? 'Skud' : firstNameFromEmail(userEmail)
+  const firstName = preview ? 'Skud' : username || firstNameFromEmail(userEmail)
   const hasConfirmedBalance = Boolean(
     liveStatus?.terminal_connected && typeof liveStatus.balance === 'number',
   )
@@ -300,6 +305,7 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
           firstName={firstName}
           userEmail={userEmail}
           membershipExpiresAt={membershipExpiresAt}
+          onUsernameChange={setUsername}
           onSignOut={signOutOfApp}
         />
       )}
@@ -543,6 +549,7 @@ function ProfileView({
   firstName,
   userEmail,
   membershipExpiresAt,
+  onUsernameChange,
   onSignOut,
 }: {
   preview: boolean
@@ -550,8 +557,14 @@ function ProfileView({
   firstName: string
   userEmail: string | null
   membershipExpiresAt?: string
+  onUsernameChange: (username: string) => void
   onSignOut: () => void
 }) {
+  const [usernameDraft, setUsernameDraft] = useState(firstName)
+  const [editingUsername, setEditingUsername] = useState(false)
+  const [savingUsername, setSavingUsername] = useState(false)
+  const [usernameError, setUsernameError] = useState<string | null>(null)
+  const [usernameSaved, setUsernameSaved] = useState(false)
   const displayName = preview ? 'Skud Student' : firstName || 'SkuD Turbo member'
   const displayEmail = preview ? 'student@example.com' : userEmail ?? 'Not available'
   const initials = (preview ? 'SS' : firstName || 'ST').slice(0, 2).toUpperCase()
@@ -560,6 +573,34 @@ function ProfileView({
     ? validExpiry.toLocaleDateString()
     : null
   const helpMessage = `Hello, I need help with my SkuD Turbo account.\nName: ${displayName}\nEmail: ${displayEmail}`
+
+  async function saveUsername() {
+    const nextUsername = usernameDraft.trim()
+    if (!/^[A-Za-z0-9._-]{3,32}$/.test(nextUsername)) {
+      setUsernameError('Use 3–32 letters, numbers, periods, underscores, or hyphens.')
+      return
+    }
+
+    setSavingUsername(true)
+    setUsernameError(null)
+    setUsernameSaved(false)
+    try {
+      const { error } = await getBrowserSupabase().auth.updateUser({
+        data: { username: nextUsername },
+      })
+      if (error) {
+        setUsernameError(error.message)
+        return
+      }
+      onUsernameChange(nextUsername)
+      setEditingUsername(false)
+      setUsernameSaved(true)
+    } catch (error) {
+      setUsernameError(error instanceof Error ? error.message : 'Could not save your username.')
+    } finally {
+      setSavingUsername(false)
+    }
+  }
 
   return (
     <div className="mx-auto flex w-full max-w-xl flex-1 flex-col gap-6 px-4 pt-5 sm:px-6">
@@ -600,7 +641,85 @@ function ProfileView({
       <section aria-labelledby="profile-details" className="flex flex-col gap-3">
         <h2 id="profile-details" className="text-[10px] font-extrabold uppercase tracking-[0.18em] text-muted-foreground">Personal details</h2>
         <dl className="divide-y divide-border border-y border-border text-sm">
-          <div className="flex flex-wrap justify-between gap-x-4 gap-y-1 py-3"><dt className="text-muted-foreground">Full name</dt><dd className="break-all text-right font-semibold">{displayName}</dd></div>
+          <div className="flex flex-wrap justify-between gap-x-4 gap-y-2 py-3">
+            <dt className="text-muted-foreground">Username</dt>
+            <dd className="min-w-0 flex-1 text-right font-semibold">
+              {editingUsername ? (
+                <form
+                  onSubmit={(event) => {
+                    event.preventDefault()
+                    void saveUsername()
+                  }}
+                  className="flex flex-col items-end gap-2"
+                >
+                  <label htmlFor="profile-username" className="sr-only">Username</label>
+                  <input
+                    id="profile-username"
+                    name="username"
+                    type="text"
+                    autoComplete="nickname"
+                    minLength={3}
+                    maxLength={32}
+                    pattern="[A-Za-z0-9._-]{3,32}"
+                    required
+                    value={usernameDraft}
+                    onChange={(event) => {
+                      setUsernameDraft(event.target.value)
+                      setUsernameError(null)
+                    }}
+                    disabled={savingUsername}
+                    className="h-10 w-full rounded-sm border border-input bg-background px-3 text-left text-sm font-medium outline-none focus-visible:border-primary focus-visible:ring-3 focus-visible:ring-ring/50"
+                  />
+                  <p className="text-left text-xs font-normal text-muted-foreground">
+                    This display username does not change your sign-in email.
+                  </p>
+                  <div className="flex gap-2">
+                    <button
+                      type="submit"
+                      disabled={savingUsername}
+                      className="min-h-9 rounded-sm bg-primary px-3 text-xs font-extrabold text-primary-foreground disabled:cursor-wait disabled:opacity-60"
+                    >
+                      {savingUsername ? 'Saving…' : 'Save'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingUsername}
+                      onClick={() => {
+                        setUsernameDraft(firstName)
+                        setEditingUsername(false)
+                        setUsernameError(null)
+                      }}
+                      className="min-h-9 rounded-sm border border-border px-3 text-xs font-extrabold text-muted-foreground disabled:opacity-60"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                  {usernameError && <p role="alert" className="text-left text-xs font-normal text-destructive">{usernameError}</p>}
+                </form>
+              ) : (
+                <div className="flex items-center justify-end gap-3">
+                  <span className="break-all">{displayName}</span>
+                  {!preview && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUsernameDraft(firstName)
+                        setUsernameError(null)
+                        setUsernameSaved(false)
+                        setEditingUsername(true)
+                      }}
+                      className="shrink-0 text-xs font-extrabold text-primary hover:underline"
+                    >
+                      Edit
+                    </button>
+                  )}
+                </div>
+              )}
+              {usernameSaved && !editingUsername && (
+                <p role="status" className="mt-1 text-xs font-normal text-[#4bb543]">Username saved.</p>
+              )}
+            </dd>
+          </div>
           <div className="flex flex-wrap justify-between gap-x-4 gap-y-1 py-3"><dt className="text-muted-foreground">Email</dt><dd className="min-w-0 max-w-full break-all text-right font-semibold">{displayEmail}</dd></div>
           <div className="flex flex-wrap justify-between gap-x-4 gap-y-1 py-3"><dt className="text-muted-foreground">Following</dt><dd className="break-all text-right font-semibold">SkudTurbo</dd></div>
         </dl>
