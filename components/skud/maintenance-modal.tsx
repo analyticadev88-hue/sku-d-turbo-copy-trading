@@ -10,7 +10,7 @@ import {
 } from '@/components/ui/dialog'
 
 // Temporary maintenance notice — flip to false (or delete this component) when the server update is done.
-const MAINTENANCE_MODE = false
+const MAINTENANCE_MODE = true
 
 export function MaintenanceModal() {
   if (!MAINTENANCE_MODE) return null
