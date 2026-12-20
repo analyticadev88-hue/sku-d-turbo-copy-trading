@@ -387,9 +387,9 @@ export function AdminConnected() {
               {account.state === 'login_unverified' && account.message && (
                 <p className="mt-2 text-[10px] leading-relaxed text-primary/90">{account.message}</p>
               )}
-              {account.is_active && account.role === 'student' && (
+              {account.is_active && (
                 <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-white/10 pt-3">
-                  {account.state === 'sleeping' ? (
+                  {account.role === 'student' && account.state === 'sleeping' ? (
                     <button
                       type="button"
                       onClick={() => void accountAction(account.login, 'launch')}
@@ -417,14 +417,16 @@ export function AdminConnected() {
                             ? `Restarted · wait ${Math.ceil(((rowActions[account.login]?.cooldownUntil ?? 0) - Date.now()) / 60000)}m`
                             : 'Restart'}
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => void accountAction(account.login, 'pause')}
-                        disabled={rowActions[account.login]?.busy != null}
-                        className="inline-flex min-h-9 items-center rounded-sm border border-white/15 px-3 text-[9px] font-extrabold uppercase tracking-[0.08em] text-white/70 transition-colors hover:border-primary/50 hover:text-white disabled:cursor-wait disabled:opacity-50"
-                      >
-                        {rowActions[account.login]?.busy === 'pause' ? 'Pausing…' : 'Pause terminal'}
-                      </button>
+                      {account.role === 'student' && (
+                        <button
+                          type="button"
+                          onClick={() => void accountAction(account.login, 'pause')}
+                          disabled={rowActions[account.login]?.busy != null}
+                          className="inline-flex min-h-9 items-center rounded-sm border border-white/15 px-3 text-[9px] font-extrabold uppercase tracking-[0.08em] text-white/70 transition-colors hover:border-primary/50 hover:text-white disabled:cursor-wait disabled:opacity-50"
+                        >
+                          {rowActions[account.login]?.busy === 'pause' ? 'Pausing…' : 'Pause terminal'}
+                        </button>
+                      )}
                     </>
                   )}
                   {rowActions[account.login]?.message && (
