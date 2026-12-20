@@ -7,6 +7,7 @@ function jsonError(error: string, status: number) {
   return Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } })
 }
 
+
 export async function POST(request: Request) {
   const origin = request.headers.get('origin')
   if (origin && origin !== new URL(request.url).origin) {
@@ -106,7 +107,7 @@ export async function POST(request: Request) {
   }
 
   const bridgeBody = await bridgeResponse.json().catch(() => null) as
-    | { error?: string; launched?: boolean }
+    | { error?: string; launched?: boolean; deferred?: boolean; message?: string }
     | null
   if (!bridgeResponse.ok) {
     console.error('[mt5 enroll] bridge rejected login', login, bridgeResponse.status, JSON.stringify(bridgeBody))
@@ -115,7 +116,7 @@ export async function POST(request: Request) {
     )
     return jsonError('We could not connect your MT5 account right now. Please try again in a moment or contact your mentor.', bridgeResponse.status)
   }
-  if (!bridgeBody?.launched) {
+  if (!bridgeBody?.launched && !bridgeBody?.deferred) {
     console.error('[mt5 enroll] bridge could not launch terminal for login', login, JSON.stringify(bridgeBody))
     await recordProvisioningError(bridgeBody?.error ?? 'The bridge did not start the MT5 terminal.')
     return jsonError('We could not connect your MT5 account right now. Please try again in a moment or contact your mentor.', 502)
@@ -127,7 +128,13 @@ export async function POST(request: Request) {
     .digest('base64url')
 
   return Response.json(
-    { login, server, statusToken: `${expires}.${statusSignature}`, state: 'provisioning' },
+    {
+      login,
+      server,
+      statusToken: `${expires}.${statusSignature}`,
+      state: bridgeBody.deferred ? 'waiting_for_mentor' : 'provisioning',
+      ...(bridgeBody.message ? { message: bridgeBody.message } : {}),
+    },
     { headers: { 'Cache-Control': 'no-store' } },
   )
 }

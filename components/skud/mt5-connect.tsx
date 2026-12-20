@@ -26,7 +26,16 @@ export function Mt5ConnectDialog({
 }) {
   const [showPassword, setShowPassword] = useState(false)
   const [isSubmitting, setIsSubmitting] = useState(false)
+  const [waitingForSkuD, setWaitingForSkuD] = useState(false)
   const [formMessage, setFormMessage] = useState<string | null>(null)
+
+  function handleOpenChange(nextOpen: boolean) {
+    if (nextOpen) {
+      setWaitingForSkuD(false)
+      setFormMessage(null)
+    }
+    onOpenChange(nextOpen)
+  }
 
   async function handleAccountSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -37,6 +46,7 @@ export function Mt5ConnectDialog({
     const password = String(formData.get('password') ?? '')
     const server = String(formData.get('server') ?? '')
     setIsSubmitting(true)
+    setWaitingForSkuD(false)
     setFormMessage('Submitting account to the MT5 bridge...')
 
     try {
@@ -56,6 +66,7 @@ export function Mt5ConnectDialog({
         login?: string
         server?: string
         statusToken?: string
+        state?: string
       }
       if (!response.ok) throw new Error(result.error ?? 'Could not submit the MT5 account.')
       if (!result.login || !result.server || !result.statusToken) {
@@ -64,6 +75,12 @@ export function Mt5ConnectDialog({
 
       saveStoredAccount({ login: result.login, server: result.server, statusToken: result.statusToken })
       form.reset()
+      if (result.state === 'waiting_for_mentor') {
+        setWaitingForSkuD(true)
+        setFormMessage('Account saved. Your MT5 terminal will start automatically once SkuD Turbo is ready.')
+        setIsSubmitting(false)
+        return
+      }
       window.location.assign('/dashboard?portal=1')
     } catch (error) {
       setFormMessage(error instanceof Error ? error.message : 'Could not submit the MT5 account.')
@@ -72,7 +89,7 @@ export function Mt5ConnectDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent
         showCloseButton={false}
         className="top-auto bottom-0 left-0 right-0 max-h-[88dvh] w-full max-w-none translate-x-0 translate-y-0 overflow-y-auto rounded-t-2xl border-white/10 bg-[#111114] p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] text-white sm:top-1/2 sm:bottom-auto sm:left-1/2 sm:right-auto sm:max-w-md sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-xl sm:p-6"
@@ -142,10 +159,16 @@ export function Mt5ConnectDialog({
               </div>
               <button
                 type="submit"
-                disabled={isSubmitting || preview}
+                disabled={isSubmitting || waitingForSkuD || preview}
                 className="inline-flex min-h-11 items-center justify-center rounded-md bg-primary px-5 text-sm font-extrabold text-white transition-colors hover:bg-primary/85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground disabled:cursor-wait disabled:opacity-60"
               >
-                {preview ? 'Preview connection' : isSubmitting ? 'Connecting account...' : 'Connect MT5 account'}
+                {preview
+                  ? 'Preview connection'
+                  : waitingForSkuD
+                    ? 'Account saved'
+                    : isSubmitting
+                      ? 'Connecting account...'
+                      : 'Connect MT5 account'}
               </button>
               {formMessage && <p role="status" className="text-xs leading-relaxed text-white/55">{formMessage}</p>}
             </form>

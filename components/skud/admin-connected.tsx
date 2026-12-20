@@ -212,8 +212,9 @@ export function AdminConnected() {
   const connectedCount = activeClients.filter((account) => account.ea_connected).length
   const fundedCount = activeClients.filter((account) => (account.balance ?? 0) > 0).length
   const pausedCount = activeClients.filter((account) => account.state === 'sleeping').length
+  const waitingForMentorCount = activeClients.filter((account) => account.state === 'waiting_for_mentor').length
   const notReportingCount = activeClients.filter((account) =>
-    account.state !== 'sleeping' && !account.ea_connected,
+    account.state !== 'sleeping' && account.state !== 'waiting_for_mentor' && !account.ea_connected,
   ).length
 
   const trimmedQuery = query.trim()
@@ -294,7 +295,7 @@ export function AdminConnected() {
             </div>
           </div>
           <p className="mt-2 text-[10px] leading-relaxed text-white/40">
-            {totalCount} active client MT5 accounts. Client counters and controls exclude mentor/admin accounts listed below. Connected client accounts with funds receive every trade; "Not reporting" means the terminal runs but its EA never checks in — restart it, and if it stays dark, check that slot's MQL5 logs. Paused client accounts have no funds and restart automatically when money arrives.
+            {totalCount} active client MT5 accounts. Client counters and controls exclude mentor/admin accounts listed below. Connected client accounts with funds receive every trade; "Not reporting" accounts can be restarted, while {waitingForMentorCount} are waiting for SkuD Turbo to confirm its source connection and will launch automatically once it is ready. Paused client accounts have no funds and restart automatically when money arrives.
           </p>
         </>
       )}
@@ -369,6 +370,11 @@ export function AdminConnected() {
                     Login not confirmed
                   </span>
                 )}
+                {account.state === 'waiting_for_mentor' && (
+                  <span className="rounded-full border border-amber-400/40 px-2.5 py-1 text-[9px] font-extrabold uppercase tracking-[0.1em] text-amber-300">
+                    Waiting for SkuD Turbo
+                  </span>
+                )}
               </div>
               <div className="mt-3 grid grid-cols-3 gap-2 text-xs">
                 <p className={account.terminal_running ? 'text-[#4bb543]' : 'text-amber-300'}>
@@ -384,8 +390,10 @@ export function AdminConnected() {
                   {heartbeatAge(account.last_seen)}
                 </p>
               </div>
-              {account.state === 'login_unverified' && account.message && (
-                <p className="mt-2 text-[10px] leading-relaxed text-primary/90">{account.message}</p>
+              {(account.state === 'login_unverified' || account.state === 'waiting_for_mentor') && account.message && (
+                <p className={`mt-2 text-[10px] leading-relaxed ${account.state === 'waiting_for_mentor' ? 'text-amber-300' : 'text-primary/90'}`}>
+                  {account.message}
+                </p>
               )}
               {account.is_active && (
                 <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-white/10 pt-3">
@@ -405,6 +413,7 @@ export function AdminConnected() {
                         onClick={() => void accountAction(account.login, 'restart')}
                         disabled={
                           rowActions[account.login]?.busy != null ||
+                          account.state === 'waiting_for_mentor' ||
                           (rowActions[account.login]?.cooldownUntil ?? 0) > Date.now()
                         }
                         aria-label={`Restart MT5 terminal for ${account.login}`}
@@ -415,7 +424,9 @@ export function AdminConnected() {
                           ? 'Restarting…'
                           : (rowActions[account.login]?.cooldownUntil ?? 0) > Date.now()
                             ? `Restarted · wait ${Math.ceil(((rowActions[account.login]?.cooldownUntil ?? 0) - Date.now()) / 60000)}m`
-                            : 'Restart'}
+                            : account.state === 'waiting_for_mentor'
+                              ? 'Waiting for SkuD Turbo'
+                              : 'Restart'}
                       </button>
                       {account.role === 'student' && (
                         <button

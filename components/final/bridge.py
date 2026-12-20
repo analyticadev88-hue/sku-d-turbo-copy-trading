@@ -659,6 +659,71 @@ def reset_terminal_statuses_on_boot() -> None:
         )
 
 
+_deferred_student_launches = threading.Event()
+
+
+def _mentor_readiness_error(account: dict | sqlite3.Row, running: set[str] | None = None,
+                            now: float | None = None) -> str | None:
+    if str(account["role"] or "student") != "student":
+        return None
+    mentor_id = str(account["mentor_id"] or "")
+    if not mentor_id:
+        return "SkuD Turbo has not assigned a source account to this student yet."
+
+    with db_session() as db:
+        mentor = db.execute(
+            "SELECT m.login,m.server,m.is_active,a.is_active AS account_active,"
+            "a.server AS account_server,ts.connected,ts.last_seen,ts.server AS reported_server,"
+            "ts.balance_updated_at "
+            "FROM mentors m "
+            "LEFT JOIN accounts a ON a.login=m.login AND a.mentor_id=m.mentor_id AND a.role='mentor' "
+            "LEFT JOIN terminal_status ts ON ts.login=m.login "
+            "WHERE m.mentor_id=?",
+            (mentor_id,),
+        ).fetchone()
+    if not mentor or not mentor["is_active"] or not mentor["account_active"]:
+        return "SkuD Turbo's source account is not active on the bridge."
+
+    if running is None:
+        try:
+            running = tm.running_logins(ttl=0)
+        except RuntimeError as error:
+            return f"Could not verify the mentor terminal process: {error}"
+    if mentor["login"] not in running:
+        return "SkuD Turbo's source terminal is not running."
+
+    now = time.time() if now is None else now
+    heartbeat_age = now - mentor["last_seen"] if mentor["last_seen"] is not None else None
+    if (not mentor["connected"] or heartbeat_age is None
+            or heartbeat_age < 0 or heartbeat_age >= HEARTBEAT_STALE_SEC):
+        return "SkuD Turbo is waiting for a fresh EA heartbeat from its source terminal."
+    if mentor["account_server"] != mentor["server"] or mentor["reported_server"] != mentor["server"]:
+        return "SkuD Turbo's source terminal has not confirmed the configured broker server."
+    balance_age = (
+        now - mentor["balance_updated_at"]
+        if mentor["balance_updated_at"] is not None else None
+    )
+    if balance_age is None or balance_age < 0 or balance_age >= HEARTBEAT_STALE_SEC:
+        return "SkuD Turbo's source terminal has not reported a fresh balance."
+    return None
+
+
+def _ensure_account_terminal(account: dict | sqlite3.Row,
+                             running: set[str] | None = None) -> tuple[bool, str]:
+    readiness_error = _mentor_readiness_error(account, running=running)
+    if readiness_error:
+        if str(account["role"] or "student") == "student":
+            _deferred_student_launches.set()
+        return False, f"Student terminal launch blocked: {readiness_error}"
+    return tm.ensure_terminal(dict(account))
+
+
+def _ensure_account_terminal_in_background(account: dict | sqlite3.Row) -> None:
+    launched, message = _ensure_account_terminal(account)
+    if not launched:
+        LOG.warning("Terminal launch for login %s was not started: %s", account["login"], message)
+
+
 def reconcile_missing_terminals() -> dict:
     """Launch active accounts whose managed MT5 terminal is not currently running."""
     running = tm.running_logins(ttl=0)
@@ -673,7 +738,15 @@ def reconcile_missing_terminals() -> dict:
         if login in running:
             results.append({"login": login, "status": "already_running"})
             continue
-        ok, message = tm.ensure_terminal(dict(row))
+        readiness_error = _mentor_readiness_error(row, running=running)
+        if readiness_error:
+            results.append({
+                "login": login,
+                "status": "deferred",
+                "message": f"Student terminal launch blocked: {readiness_error}",
+            })
+            continue
+        ok, message = _ensure_account_terminal(row, running=running)
         if not ok:
             status = "failed"
         elif "already running" in message:
@@ -683,14 +756,20 @@ def reconcile_missing_terminals() -> dict:
         else:
             status = "launch_requested"
         results.append({"login": login, "status": status, "message": message})
-    return {
+    result = {
         "active_accounts": len(rows),
         "already_running": sum(result["status"] == "already_running" for result in results),
         "launch_requested": sum(result["status"] == "launch_requested" for result in results),
         "in_progress": sum(result["status"] == "in_progress" for result in results),
+        "deferred": sum(result["status"] == "deferred" for result in results),
         "failed": sum(result["status"] == "failed" for result in results),
         "results": results,
     }
+    if result["deferred"]:
+        _deferred_student_launches.set()
+    else:
+        _deferred_student_launches.clear()
+    return result
 
 
 def launch_missing_batch(limit: int) -> dict:
@@ -708,18 +787,29 @@ def launch_missing_batch(limit: int) -> dict:
         ).fetchall()
     results = []
     remaining = 0
+    deferred = 0
     budget = max(1, int(limit))
     for row in rows:
         login = row["login"]
         if login in running:
             results.append({"login": login, "status": "already_running"})
             continue
+        readiness_error = _mentor_readiness_error(row, running=running)
+        if readiness_error:
+            deferred += 1
+            remaining += 1
+            results.append({
+                "login": login,
+                "status": "deferred",
+                "message": f"Student terminal launch blocked: {readiness_error}",
+            })
+            continue
         if budget <= 0:
             remaining += 1
             results.append({"login": login, "status": "pending_batch"})
             continue
         budget -= 1
-        ok, message = tm.ensure_terminal(dict(row))
+        ok, message = _ensure_account_terminal(row, running=running)
         if not ok:
             status = "failed"
         elif "already running" in message:
@@ -734,6 +824,7 @@ def launch_missing_batch(limit: int) -> dict:
         "already_running": sum(result["status"] == "already_running" for result in results),
         "launch_requested": sum(result["status"] == "launch_requested" for result in results),
         "in_progress": sum(result["status"] == "in_progress" for result in results),
+        "deferred": deferred,
         "failed": sum(result["status"] == "failed" for result in results),
         "remaining": remaining,
         "results": results,
@@ -743,8 +834,29 @@ def launch_missing_batch(limit: int) -> dict:
 def reconcile_on_boot(force_refresh: bool = False) -> None:
     """Launch active accounts, optionally closing and refreshing managed terminals first."""
     if force_refresh:
-        LOG.warning("Closing managed MT5 terminals before refreshing EA/profile files")
-        tm.stop_managed_terminals()
+        try:
+            running = tm.running_logins(ttl=0)
+        except RuntimeError as error:
+            LOG.error("Terminal refresh skipped because running terminals could not be enumerated: %s", error)
+            _boot_launches_complete.set()
+            return
+        LOG.warning("Refreshing eligible managed MT5 terminals before recovery")
+        with db_session() as db:
+            accounts = db.execute("SELECT * FROM accounts ORDER BY created_at").fetchall()
+        for account in accounts:
+            login = account["login"]
+            if login not in running:
+                continue
+            if account["role"] == "student":
+                readiness_error = _mentor_readiness_error(account, running=running)
+                if readiness_error:
+                    LOG.warning(
+                        "Preserving running student terminal %s during refresh: %s",
+                        login,
+                        readiness_error,
+                    )
+                    continue
+            tm.stop_account_terminal(account["folder_path"])
     try:
         result = reconcile_missing_terminals()
     except RuntimeError as error:
@@ -755,11 +867,13 @@ def reconcile_on_boot(force_refresh: bool = False) -> None:
         if account["status"] == "failed":
             LOG.error("Terminal recovery failed for login %s: %s", account["login"], account["message"])
     LOG.info(
-        "Terminal recovery complete: %d active, %d already running, %d launch requested, %d in progress, %d failed",
+        "Terminal recovery complete: %d active, %d already running, %d launch requested, %d in progress, "
+        "%d deferred until SkuD Turbo is ready, %d failed",
         result["active_accounts"],
         result["already_running"],
         result["launch_requested"],
         result["in_progress"],
+        result["deferred"],
         result["failed"],
     )
     _boot_launches_complete.set()
@@ -775,6 +889,24 @@ def start_reconciliation_in_background(force_refresh: bool = False) -> threading
     )
     worker.start()
     return worker
+
+
+def _deferred_student_launch_loop() -> None:
+    while True:
+        if not _deferred_student_launches.wait(timeout=60):
+            continue
+        time.sleep(15)
+        try:
+            result = reconcile_missing_terminals()
+        except RuntimeError as error:
+            LOG.warning("Deferred student terminal recovery could not enumerate running terminals: %s", error)
+            continue
+        if result["launch_requested"]:
+            LOG.info(
+                "Deferred recovery launched %d student terminal(s); %d still waiting for SkuD Turbo.",
+                result["launch_requested"],
+                result["deferred"],
+            )
 
 
 class BridgeHandler(BaseHTTPRequestHandler):
@@ -928,7 +1060,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             with db_session() as db:
                 if login:
                     account = db.execute(
-                        "SELECT server,is_active,asleep FROM accounts WHERE login=?", (login,)
+                        "SELECT server,is_active,asleep,role,mentor_id FROM accounts WHERE login=?", (login,)
                     ).fetchone()
                     if not account:
                         return self._send(404, {"error": "Unknown MT5 student account."})
@@ -981,6 +1113,18 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     else:
                         state = "starting"
                         message = "Waiting for MT5 to confirm the broker login. If this continues, verify the login, trading password, and server."
+                    if (
+                        account["role"] == "student"
+                        and account["is_active"]
+                        and not account["asleep"]
+                        and not connected
+                    ):
+                        running = tm.running_logins()
+                        if login not in running:
+                            readiness_error = _mentor_readiness_error(account, running=running, now=now)
+                            if readiness_error:
+                                state = "waiting_for_mentor"
+                                message = f"Waiting for SkuD Turbo: {readiness_error}"
                     issue = db.execute(
                         "SELECT status,COALESCE(result_message,'') AS result_message,created_at FROM orders "
                         "WHERE login=? AND status IN ('rejected','failed') AND created_at>? "
@@ -1084,6 +1228,16 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     else:
                         state = "starting"
                         message = "Waiting for MT5 to confirm the broker login."
+                    if (
+                        row["role"] == "student"
+                        and row["is_active"]
+                        and not row["asleep"]
+                        and row["login"] not in running
+                    ):
+                        readiness_error = _mentor_readiness_error(row, running=running, now=now)
+                        if readiness_error:
+                            state = "waiting_for_mentor"
+                            message = f"Waiting for SkuD Turbo: {readiness_error}"
                     trading_allowed = (
                         bool(row["heartbeat_trading_allowed"])
                         if mode_known and has_heartbeat
@@ -1667,6 +1821,23 @@ class BridgeHandler(BaseHTTPRequestHandler):
             now = time.time()
             with db_session() as db:
                 existing = db.execute("SELECT * FROM accounts WHERE login=?", (account["login"],)).fetchone()
+            effective_role = account["role"]
+            effective_mentor_id = account["mentor_id"]
+            if existing:
+                if not role_provided:
+                    effective_role = existing["role"]
+                if not effective_mentor_id:
+                    effective_mentor_id = existing["mentor_id"]
+            launch_account = {
+                **account,
+                "role": effective_role,
+                "mentor_id": effective_mentor_id,
+            }
+            readiness_error = _mentor_readiness_error(launch_account)
+            if readiness_error and existing:
+                return self._send(503, {
+                    "error": f"Student terminal launch blocked: {readiness_error}",
+                })
             if existing:
                 folder_path = existing["folder_path"]
                 with db_session() as db:
@@ -1733,7 +1904,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 "password": account["password"],
                 "server": account["server"],
                 "folder_path": folder_path,
-                "role": account["role"],
+                "role": effective_role,
+                "mentor_id": effective_mentor_id,
             }
             # Role defaults to "student" when the request omits it, but the stored
             # role may be "mentor" (the CASE-WHEN above keeps it). Launch with the
@@ -1755,8 +1927,17 @@ class BridgeHandler(BaseHTTPRequestHandler):
                             "mentor_id": mentor_row["mentor_id"],
                             "mentor_name": mentor_row["mentor_name"],
                         }
-            launched, message = tm.ensure_terminal(launch_account)
-            return self._send(200, {
+            launched, message = _ensure_account_terminal(launch_account)
+            if not launched and message.startswith("Student terminal launch blocked:") and not existing:
+                _deferred_student_launches.set()
+                return self._send(200, {
+                    "login": account["login"],
+                    "folder_path": folder_path,
+                    "launched": False,
+                    "deferred": True,
+                    "message": message,
+                })
+            return self._send(200 if launched else 503, {
                 "login": account["login"],
                 "folder_path": folder_path,
                 "launched": launched,
@@ -1793,6 +1974,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 return self._send(404, {"error": "Unknown account."})
             if not account["is_active"]:
                 return self._send(409, {"error": "Account is deactivated. Reconnect it from the app first."})
+            readiness_error = _mentor_readiness_error(account)
+            if readiness_error:
+                _deferred_student_launches.set()
+                return self._send(503, {
+                    "error": f"Student terminal restart blocked: {readiness_error}",
+                })
             try:
                 tm.stop_account_terminal(account["folder_path"])
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
@@ -2000,7 +2187,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     (idempotency_key, request_hash, json.dumps(response_body), now),
                 )
             if login not in tm.running_logins():
-                threading.Thread(target=tm.ensure_terminal, args=(dict(account),), daemon=True).start()
+                threading.Thread(
+                    target=_ensure_account_terminal_in_background,
+                    args=(dict(account),),
+                    daemon=True,
+                ).start()
             return self._send(202, response_body)
         if parsed.path == "/v1/positions/close":
             if not client_authed(self.headers.get("Authorization", "")):
@@ -2042,7 +2233,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     [(record["id"], login, ticket, action, now, now) for record, ticket in zip(created, normalized)],
                 )
             if login not in tm.running_logins():
-                threading.Thread(target=tm.ensure_terminal, args=(dict(account),), daemon=True).start()
+                threading.Thread(
+                    target=_ensure_account_terminal_in_background,
+                    args=(dict(account),),
+                    daemon=True,
+                ).start()
             return self._send(202, {"closes": created, "count": len(created)})
         match = re.fullmatch(r"/v1/commands/([0-9a-f-]+)/result", parsed.path)
         if match:
@@ -2192,6 +2387,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 known = db.execute("SELECT 1 FROM accounts WHERE login=?", (login,)).fetchone()
                 if not known:
                     return self._send(403, {"error": "Heartbeat login is not a registered SkuD account."})
+                mentor_account = db.execute(
+                    "SELECT 1 FROM mentors m JOIN accounts a ON a.login=m.login "
+                    "WHERE m.login=? AND m.is_active=1 AND a.is_active=1 AND a.role='mentor'",
+                    (login,),
+                ).fetchone()
                 previous = db.execute(
                     "SELECT connected,ever_connected FROM terminal_status WHERE login=?", (login,)
                 ).fetchone()
@@ -2210,6 +2410,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     (login, int(connected), int(trading_allowed), int(connected), heartbeat_at,
                      message, server, balance, currency, margin_mode, heartbeat_at),
                 )
+            if connected and mentor_account:
+                _deferred_student_launches.set()
             _log_status_transition(
                 login,
                 None if previous is None else bool(previous["connected"]),
@@ -2301,13 +2503,15 @@ def _run_batch(batch_size: int) -> None:
             LOG.error("Batch launch failed for login %s: %s", account["login"], account["message"])
     if result["remaining"] > 0:
         LOG.info(
-            "Batch: %d launched, %d already running, %d failed — %d still pending. Press Enter for the next batch.",
-            result["launch_requested"], result["already_running"], result["failed"], result["remaining"],
+            "Batch: %d launched, %d already running, %d deferred until SkuD Turbo is ready, %d failed — "
+            "%d still pending. Press Enter for the next batch.",
+            result["launch_requested"], result["already_running"], result["deferred"],
+            result["failed"], result["remaining"],
         )
     else:
         LOG.info(
-            "Batch: %d launched, %d already running, %d failed — all active terminals are running.",
-            result["launch_requested"], result["already_running"], result["failed"],
+            "Batch: %d launched, %d already running, %d deferred until SkuD Turbo is ready, %d failed.",
+            result["launch_requested"], result["already_running"], result["deferred"], result["failed"],
         )
         _boot_launches_complete.set()
 
@@ -2323,7 +2527,7 @@ def _launch_single_login(login: str) -> None:
     if not account["is_active"]:
         LOG.warning("Single launch: account %s is deactivated. Reconnect it from the app first.", login)
         return
-    ok, message = tm.ensure_terminal(dict(account))
+    ok, message = _ensure_account_terminal(account)
     if ok:
         # An explicit single-launch is the operator waking this account.
         with db_session() as db:
@@ -2491,7 +2695,7 @@ def funds_check_pass(now: float | None = None) -> None:
     if pool:
         candidate = min(pool, key=lambda r: r["updated_at"] or 0)
         try:
-            launched, message = tm.ensure_terminal(dict(candidate))
+            launched, message = _ensure_account_terminal(candidate)
         except Exception as error:
             LOG.warning("Funds check for paused login %s could not launch its terminal: %s",
                         candidate["login"], error)
@@ -2613,12 +2817,18 @@ def restart_dark_terminals(now: float | None = None) -> dict:
     for row in dark:
         login = row["login"]
         try:
+            readiness_error = _mentor_readiness_error(row, running=running)
+            if readiness_error:
+                _deferred_student_launches.set()
+                message = f"Student terminal restart blocked: {readiness_error}"
+                failed.append({"login": login, "message": message})
+                continue
             if login in running:
                 tm.stop_account_terminal(row["folder_path"])
             mark_terminal_restarting(
                 login, "MT5 restarting; waiting for a fresh EA heartbeat."
             )
-            ok, message = tm.ensure_terminal(dict(row))
+            ok, message = _ensure_account_terminal(row, running=running)
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
             ok, message = False, str(error)[:200]
         if ok:
@@ -2676,7 +2886,7 @@ def _restart_dark_loop() -> None:
 def _launch_and_verify(account: sqlite3.Row) -> tuple[bool, str]:
     """Launch a terminal and confirm it survives the first few seconds, so the
     admin gets the real outcome instead of an optimistic 'launched'."""
-    ok, message = tm.ensure_terminal(dict(account))
+    ok, message = _ensure_account_terminal(account)
     if not ok:
         return False, message
     if LAUNCH_VERIFY_DELAY_SEC > 0:
@@ -2857,6 +3067,8 @@ def main() -> None:
     elif os.environ.get("SKUD_RECONCILE_ON_BOOT", "1") == "1":
         force_refresh = os.environ.get("SKUD_REFRESH_TERMINALS_ON_BOOT", "0") == "1"
         start_reconciliation_in_background(force_refresh=force_refresh)
+        threading.Thread(target=_deferred_student_launch_loop, name="skud-deferred-student-launches",
+                         daemon=True).start()
     else:
         _boot_launches_complete.set()
     server.serve_forever()

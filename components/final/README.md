@@ -123,10 +123,11 @@ settings into each managed terminal before launch and includes them in the
 slot's `/config` startup file, alongside that account's login details. This is
 necessary because the explicit startup file must also carry the WebRequest
 allowlist. Keep the master terminal closed after changing these settings so MT5
-has saved them. Existing running terminals must be restarted before changes
-take effect; use `.\start-bridge.ps1 -RefreshTerminals` to refresh all managed
-terminals. This briefly interrupts EA monitoring, but does not close positions
-held by the broker. Do not add account credentials to the master profile.
+has saved them. Use `.\start-bridge.ps1 -RefreshTerminals` to refresh managed
+terminals whose student mentor is ready. This briefly interrupts EA monitoring,
+but does not close positions held by the broker. Running student terminals are
+preserved when their mentor is not ready. Do not add account credentials to the
+master profile.
 
 On bridge startup, active mentor terminals are brought up before student
 terminals, even when `SKUD_BOOT_ORDER=desc` is set. The bridge clears each
@@ -134,6 +135,15 @@ terminal's connected/trading flags on startup and after a terminal restart,
 while retaining the actual `last_seen` timestamp. Admin status therefore stays
 pending or stale until that terminal's EA sends a new heartbeat; an old
 heartbeat is never presented as a fresh connection.
+
+Student terminals launch only after their assigned mentor process is running
+and its EA has sent a fresh connected heartbeat from the configured broker
+server, including a fresh balance report. The balance may be zero. Students
+that are not already running remain deferred and are retried during normal
+bridge reconciliation; once the mentor is ready, the student terminal launches
+automatically. If the mentor goes offline later, running student terminals are
+left alone, but new student launches and restarts are blocked until the mentor
+is ready again. Status endpoints report `waiting_for_mentor` with the reason.
 
 Before starting a managed terminal that is not already running, the bridge
 replaces the slot's contents with a clean copy of the current master template

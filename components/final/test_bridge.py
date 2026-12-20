@@ -77,6 +77,7 @@ class BridgeTests(unittest.TestCase):
             return error.code, response
 
     def setUp(self):
+        self.fake_running.clear()
         with bridge.db_session() as db:
             db.execute("DELETE FROM orders")
             db.execute("DELETE FROM batches")
@@ -96,6 +97,8 @@ class BridgeTests(unittest.TestCase):
         bridge._next_check_at.clear()
         bridge._restart_dark_active = False
         bridge._auth_fail_log_at.clear()
+        bridge._deferred_student_launches.clear()
+        bridge._boot_launches_complete.clear()
 
     def test_database_schema_is_initialized_once_per_path(self):
         path = Path(self.temp_dir.name) / "initialized-once.sqlite3"
@@ -120,6 +123,97 @@ class BridgeTests(unittest.TestCase):
             "mentor_id": "mentor-skud-01", "mentor_name": "SkudTurbo",
             "login": "987654", "server": "OtherBroker-Demo",
         })
+
+    def set_mentor_ready(self, *student_logins, reported_server="OtherBroker-Demo", report_status=True):
+        now = time.time()
+        with bridge.db_session() as db:
+            db.execute(
+                "INSERT INTO mentors(mentor_id,mentor_name,login,server,token_hash,is_active,created_at,updated_at) "
+                "VALUES('mentor-skud-01','SkudTurbo','987654','OtherBroker-Demo','',1,?,?)",
+                (now, now),
+            )
+            db.execute(
+                "INSERT INTO accounts(login,password,server,folder_path,mentor_id,role,is_active,created_at,updated_at) "
+                "VALUES('987654','mentor-pass','OtherBroker-Demo','mentor-slot','mentor-skud-01','mentor',1,?,?)",
+                (now, now),
+            )
+            for login in student_logins:
+                db.execute(
+                    "UPDATE accounts SET mentor_id='mentor-skud-01' WHERE login=?",
+                    (login,),
+                )
+        self.fake_running.add("987654")
+        if report_status:
+            status, _ = self.request("/v1/terminal/status", "POST", "test-ea-token", {
+                "login": "987654", "connected": True, "trading_allowed": True,
+                "message": "MT5 login successful", "server": reported_server,
+                "balance": 500, "currency": "USD",
+            })
+            self.assertEqual(status, 200)
+
+    def test_student_terminal_waits_for_running_connected_mentor_with_balance(self):
+        self.set_mentor_ready(report_status=False)
+        with patch.object(bridge.tm, "ensure_terminal") as ensure:
+            status, body = self.provision(login="123456", mentor_id="mentor-skud-01")
+        self.assertEqual(status, 200, body)
+        self.assertTrue(json.loads(body)["deferred"])
+        ensure.assert_not_called()
+        status, body = self.request("/v1/status?login=123456", token=BRIDGE_KEY)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body)["state"], "waiting_for_mentor")
+        status, body = self.request("/v1/accounts", token=BRIDGE_KEY)
+        self.assertEqual(status, 200, body)
+        student = next(account for account in json.loads(body)["accounts"] if account["login"] == "123456")
+        self.assertEqual(student["state"], "waiting_for_mentor")
+
+        self.request("/v1/terminal/status", "POST", "test-ea-token", {
+            "login": "987654", "connected": True, "trading_allowed": True,
+            "message": "MT5 login successful", "server": "Wrong-Demo-Server",
+            "balance": 500, "currency": "USD",
+        })
+        with patch.object(bridge.tm, "running_logins", return_value={"987654"}), \
+             patch.object(bridge.tm, "ensure_terminal") as ensure:
+            deferred = bridge.reconcile_missing_terminals()
+        self.assertEqual(deferred["deferred"], 1)
+        ensure.assert_not_called()
+
+        bridge._deferred_student_launches.clear()
+        self.request("/v1/terminal/status", "POST", "test-ea-token", {
+            "login": "987654", "connected": True, "trading_allowed": True,
+            "message": "MT5 login successful", "server": "OtherBroker-Demo",
+            "balance": 500, "currency": "USD",
+        })
+        self.assertTrue(bridge._deferred_student_launches.is_set())
+        with patch.object(bridge.tm, "running_logins", return_value={"987654"}), \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure:
+            recovered = bridge.reconcile_missing_terminals()
+        self.assertEqual(recovered["launch_requested"], 1)
+        ensure.assert_called_once()
+        self.assertEqual(ensure.call_args.args[0]["login"], "123456")
+
+    def test_student_restart_is_rejected_without_stopping_it_when_mentor_is_offline(self):
+        self.set_mentor_ready(report_status=False)
+        self.provision(login="123456", mentor_id="mentor-skud-01")
+        self.fake_running.add("123456")
+        with patch.object(bridge.tm, "stop_account_terminal") as stop, \
+             patch.object(bridge.tm, "ensure_terminal") as ensure:
+            status, body = self.request("/v1/accounts/123456/restart", "POST", BRIDGE_KEY)
+        self.assertEqual(status, 503)
+        self.assertIn("fresh EA heartbeat", json.loads(body)["error"])
+        stop.assert_not_called()
+        ensure.assert_not_called()
+        self.assertTrue(bridge._deferred_student_launches.is_set())
+
+    def test_force_refresh_preserves_running_students_when_mentor_is_unready(self):
+        self.set_mentor_ready(report_status=False)
+        self.provision(login="123456", mentor_id="mentor-skud-01")
+        mentor_folder = self._folder_of("987654")["folder_path"]
+        student_folder = self._folder_of("123456")["folder_path"]
+        with patch.object(bridge.tm, "running_logins", return_value={"987654", "123456"}), \
+             patch.object(bridge.tm, "stop_account_terminal") as stop:
+            bridge.reconcile_on_boot(force_refresh=True)
+        stop.assert_called_once_with(mentor_folder)
+        self.assertNotEqual(mentor_folder, student_folder)
 
     def mentor_event(self, event_id="123456789", event_type="open", symbol="EURUSD", position_id="123456789"):
         return self.request("/v1/mentor/events", "POST", BRIDGE_KEY, {
@@ -359,6 +453,7 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(self.request("/v1/accounts/111111/deactivate", "POST", BRIDGE_KEY)[0], 200)
             self.provision(login="222222")
             self.assertEqual(self._folder_of("222222")["folder_path"], first)
+            self.set_mentor_ready("111111", "222222")
             # 111111 reconnects while its old slot belongs to active 222222.
             self.provision(login="111111")
             reenrolled = self._folder_of("111111")
@@ -548,25 +643,27 @@ class BridgeTests(unittest.TestCase):
 
     def test_force_refresh_stops_managed_terminals_before_reconcile(self):
         self.provision()
-        with patch.object(bridge.tm, "stop_managed_terminals") as stop_managed, \
-             patch.object(bridge.tm, "running_logins", return_value=set()), \
+        self.set_mentor_ready("123456")
+        mentor_folder = self._folder_of("987654")["folder_path"]
+        with patch.object(bridge.tm, "stop_account_terminal") as stop_account, \
+             patch.object(bridge.tm, "running_logins", return_value={"987654"}), \
              patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure:
             bridge.reconcile_on_boot(force_refresh=True)
-        stop_managed.assert_called_once_with()
+        stop_account.assert_called_once_with(mentor_folder)
         ensure.assert_called_once()
 
     def test_reconcile_and_batches_launch_active_mentor_before_students(self):
         self.provision(login="111111")
         self.provision(login="222222")
-        self.provision(login="987654", mentor_id="mentor-skud-01", role="mentor")
+        self.set_mentor_ready("111111", "222222")
         with patch.dict(os.environ, {"SKUD_BOOT_ORDER": "desc"}), \
-             patch.object(bridge.tm, "running_logins", return_value=set()), \
+             patch.object(bridge.tm, "running_logins", return_value={"987654"}), \
              patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure:
             reconciled = bridge.reconcile_missing_terminals()
             batched = bridge.launch_missing_batch(1)
 
         self.assertEqual(reconciled["results"][0]["login"], "987654")
-        self.assertEqual(ensure.call_args_list[0].args[0]["login"], "987654")
+        self.assertEqual(ensure.call_args_list[0].args[0]["login"], "222222")
         self.assertEqual(batched["results"][0]["login"], "987654")
 
     def test_bridge_boot_marks_heartbeat_disconnected_without_changing_last_seen(self):
@@ -604,32 +701,34 @@ class BridgeTests(unittest.TestCase):
         with bridge.db_session() as db:
             db.execute("UPDATE accounts SET is_active=0 WHERE login='777777'")
 
-        with patch.object(bridge.tm, "running_logins", return_value={"123456"}), \
+        self.set_mentor_ready("123456", "654321")
+        with patch.object(bridge.tm, "running_logins", return_value={"123456", "987654"}), \
              patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure:
             status, body = self.request("/v1/terminals/reconcile", "POST", BRIDGE_KEY)
 
         result = json.loads(body)
         self.assertEqual(status, 200)
-        self.assertEqual(result["active_accounts"], 2)
-        self.assertEqual(result["already_running"], 1)
+        self.assertEqual(result["active_accounts"], 3)
+        self.assertEqual(result["already_running"], 2)
         self.assertEqual(result["launch_requested"], 1)
         self.assertEqual(result["failed"], 0)
-        self.assertEqual([item["login"] for item in result["results"]], ["123456", "654321"])
+        self.assertEqual([item["login"] for item in result["results"]], ["987654", "123456", "654321"])
         ensure.assert_called_once()
         self.assertEqual(ensure.call_args.args[0]["login"], "654321")
 
     def test_manual_reconcile_launches_newest_first_when_boot_order_desc(self):
         self.provision("123456")
         self.provision("654321")
+        self.set_mentor_ready("123456", "654321")
 
         with patch.dict(os.environ, {"SKUD_BOOT_ORDER": "desc"}), \
-             patch.object(bridge.tm, "running_logins", return_value=set()), \
+             patch.object(bridge.tm, "running_logins", return_value={"987654"}), \
              patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")):
             status, body = self.request("/v1/terminals/reconcile", "POST", BRIDGE_KEY)
 
         result = json.loads(body)
         self.assertEqual(status, 200)
-        self.assertEqual([item["login"] for item in result["results"]], ["654321", "123456"])
+        self.assertEqual([item["login"] for item in result["results"]], ["987654", "654321", "123456"])
 
     def test_manual_reconcile_requires_bridge_authentication(self):
         with patch.object(bridge.tm, "ensure_terminal") as ensure:
@@ -687,6 +786,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_explicit_ea_heartbeat_marks_matching_login_connected(self):
         self.provision()
+        self.set_mentor_ready("123456")
         status, _ = self.request("/v1/terminal/status", "POST", "test-ea-token",
                                  {"login": "123456", "connected": True, "message": "MT5 login successful",
                                   "server": "DerivSVG-Server-02"})
@@ -723,6 +823,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_account_list_exposes_client_monitoring_status_without_unconfirmed_balance(self):
         self.provision()
+        self.set_mentor_ready("123456")
         status, body = self.request("/v1/accounts", token=BRIDGE_KEY)
         self.assertEqual(status, 200)
         account = json.loads(body)["accounts"][0]
@@ -743,6 +844,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_disconnected_heartbeat_preserves_last_confirmed_balance(self):
         self.provision()
+        self.set_mentor_ready("123456")
         self.request("/v1/terminal/status", "POST", "test-ea-token", {
             "login": "123456", "connected": True, "trading_allowed": True,
             "server": "DerivSVG-Server-02", "margin_mode": "hedging",
@@ -842,6 +944,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_unconfirmed_login_has_actionable_status(self):
         self.provision()
+        self.set_mentor_ready("123456")
         status, _ = self.request("/v1/terminal/status", "POST", "test-ea-token", {
             "login": "123456", "connected": False, "trading_allowed": False,
             "server": "DerivSVG-Server-02",
@@ -1013,6 +1116,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_reprovision_updates_credentials_without_duplicate(self):
         self.provision(server="DerivSVG-Server")
+        self.set_mentor_ready("123456")
         with bridge.db_session() as db:
             folder_path = db.execute("SELECT folder_path FROM accounts WHERE login='123456'").fetchone()["folder_path"]
         with patch.object(bridge.tm, "stop_account_terminal") as stop_terminal:
@@ -1020,11 +1124,13 @@ class BridgeTests(unittest.TestCase):
         stop_terminal.assert_called_once_with(folder_path)
         status, body = self.request("/v1/accounts", token=BRIDGE_KEY)
         accounts = json.loads(body)["accounts"]
-        self.assertEqual(len(accounts), 1)
-        self.assertEqual(accounts[0]["server"], "DerivSVG-Server-03")
+        students = [account for account in accounts if account["role"] == "student"]
+        self.assertEqual(len(students), 1)
+        self.assertEqual(students[0]["server"], "DerivSVG-Server-03")
 
     def test_reprovision_keeps_old_credentials_if_terminal_cannot_stop(self):
         self.provision(server="DerivSVG-Server")
+        self.set_mentor_ready("123456")
         with patch.object(bridge.tm, "stop_account_terminal", side_effect=RuntimeError("still running")):
             status, body = self.provision(server="DerivSVG-Server-03")
         self.assertEqual(status, 503)
@@ -1307,9 +1413,11 @@ class BridgeTests(unittest.TestCase):
 
     def test_launch_endpoint_starts_one_account(self):
         self.provision(login="123456", mentor_id="mentor-skud-01")
+        self.set_mentor_ready("123456")
+        self.fake_running.add("123456")
         with patch.object(bridge, "LAUNCH_VERIFY_DELAY_SEC", 0), \
              patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")), \
-             patch.object(bridge.tm, "running_logins", return_value={"123456"}):
+             patch.object(bridge.tm, "running_logins", return_value={"123456", "987654"}):
             status, _ = self.request("/v1/accounts/123456/launch", "POST", BRIDGE_KEY)
         self.assertEqual(status, 200)
         with bridge.db_session() as db:
@@ -1319,13 +1427,16 @@ class BridgeTests(unittest.TestCase):
     def test_launch_endpoint_rejects_unknown_or_inactive(self):
         self.assertEqual(self.request("/v1/accounts/999999/launch", "POST", BRIDGE_KEY)[0], 404)
         self.provision(login="123456", mentor_id="mentor-skud-01")
-        self.assertEqual(self.request("/v1/accounts/123456/deactivate", "POST", BRIDGE_KEY)[0], 200)
+        self.set_mentor_ready("123456")
+        with patch.object(bridge.tm, "stop_account_terminal"):
+            self.assertEqual(self.request("/v1/accounts/123456/deactivate", "POST", BRIDGE_KEY)[0], 200)
         self.assertEqual(self.request("/v1/accounts/123456/launch", "POST", BRIDGE_KEY)[0], 409)
 
     def test_launch_missing_batch_respects_limit(self):
         self.provision(login="111111", mentor_id="mentor-skud-01")
         self.provision(login="222222", mentor_id="mentor-skud-01")
         self.provision(login="333333", mentor_id="mentor-skud-01")
+        self.set_mentor_ready("111111", "222222", "333333")
 
         def fake_ensure(account):
             type(self).fake_running.add(str(account["login"]))
@@ -1342,11 +1453,12 @@ class BridgeTests(unittest.TestCase):
 
             third = bridge.launch_missing_batch(2)
             self.assertEqual(third["launch_requested"], 0)
-            self.assertEqual(third["already_running"], 3)
+            self.assertEqual(third["already_running"], 4)
 
     def test_single_launch_prompt_launches_only_that_account(self):
         self.provision(login="111111", mentor_id="mentor-skud-01")
         self.provision(login="222222", mentor_id="mentor-skud-01")
+        self.set_mentor_ready("111111", "222222")
         with bridge.db_session() as db:
             db.execute("UPDATE accounts SET asleep=1 WHERE login='222222'")
         with patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure:
@@ -1456,6 +1568,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_woken_sleeper_with_funds_resumes_copying(self):
         self.provision(login="123456")
+        self.set_mentor_ready("123456")
         with bridge.db_session() as db:
             db.execute("UPDATE accounts SET asleep=1,updated_at=? WHERE login='123456'",
                        (time.time() - 10_000,))
@@ -1471,6 +1584,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_woken_sleeper_without_funds_is_paused_again(self):
         self.provision(login="123456")
+        self.set_mentor_ready("123456")
         with bridge.db_session() as db:
             db.execute("UPDATE accounts SET asleep=1,updated_at=? WHERE login='123456'",
                        (time.time() - 10_000,))
@@ -1510,6 +1624,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_netting_sleeper_resumes_after_switching_to_hedging(self):
         self.provision(login="123456")
+        self.set_mentor_ready("123456")
         with bridge.db_session() as db:
             db.execute("UPDATE accounts SET asleep=1,updated_at=? WHERE login='123456'",
                        (time.time() - 10_000,))
@@ -1523,6 +1638,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_netting_sleeper_still_netting_is_paused_again(self):
         self.provision(login="123456")
+        self.set_mentor_ready("123456")
         with bridge.db_session() as db:
             db.execute("UPDATE accounts SET asleep=1,updated_at=? WHERE login='123456'",
                        (time.time() - 10_000,))
@@ -1546,6 +1662,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_reconnecting_wakes_a_sleeping_account(self):
         self.provision(login="123456")
+        self.set_mentor_ready("123456")
         with bridge.db_session() as db:
             db.execute("UPDATE accounts SET asleep=1 WHERE login='123456'")
         with patch.object(bridge.tm, "stop_account_terminal", lambda folder, timeout_sec=15: None):
@@ -1554,6 +1671,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_reconnect_restarts_terminal_even_with_same_credentials(self):
         self.provision(login="123456")
+        self.set_mentor_ready("123456")
         self.request("/v1/terminal/status", "POST", "test-ea-token", {
             "login": "123456", "connected": True, "trading_allowed": True,
             "message": "MT5 login successful", "server": "DerivSVG-Server-02",
@@ -1579,22 +1697,25 @@ class BridgeTests(unittest.TestCase):
     def test_reconcile_leaves_sleeping_accounts_paused(self):
         self.provision(login="111111")
         self.provision(login="222222")
+        self.set_mentor_ready("111111", "222222")
         with bridge.db_session() as db:
             db.execute("UPDATE accounts SET asleep=1 WHERE login='222222'")
-        with patch.object(bridge.tm, "running_logins", return_value=set()), \
+        with patch.object(bridge.tm, "running_logins", return_value={"987654"}), \
              patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure:
             result = bridge.reconcile_missing_terminals()
         launched = [item["login"] for item in result["results"]]
-        self.assertEqual(launched, ["111111"])
+        self.assertEqual(launched, ["987654", "111111"])
         ensure.assert_called_once()
 
     def test_launch_endpoint_wakes_a_sleeping_account(self):
         self.provision(login="123456")
+        self.set_mentor_ready("123456")
+        self.fake_running.add("123456")
         with bridge.db_session() as db:
             db.execute("UPDATE accounts SET asleep=1 WHERE login='123456'")
         with patch.object(bridge, "LAUNCH_VERIFY_DELAY_SEC", 0), \
              patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")), \
-             patch.object(bridge.tm, "running_logins", return_value={"123456"}):
+             patch.object(bridge.tm, "running_logins", return_value={"123456", "987654"}):
             status, body = self.request("/v1/accounts/123456/launch", "POST", BRIDGE_KEY)
         self.assertEqual(status, 200, body)
         self.assertTrue(json.loads(body)["launched"])
@@ -1602,15 +1723,17 @@ class BridgeTests(unittest.TestCase):
 
     def test_launch_reports_when_terminal_exits_immediately(self):
         self.provision(login="123456")
+        self.set_mentor_ready("123456")
         with patch.object(bridge, "LAUNCH_VERIFY_DELAY_SEC", 0), \
              patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")), \
-             patch.object(bridge.tm, "running_logins", return_value=set()):
+             patch.object(bridge.tm, "running_logins", return_value={"987654"}):
             status, body = self.request("/v1/accounts/123456/launch", "POST", BRIDGE_KEY)
         self.assertEqual(status, 503)
         self.assertIn("exited immediately", json.loads(body)["message"])
 
     def test_restart_endpoint_stops_then_launches(self):
         self.provision(login="123456")
+        self.set_mentor_ready("123456")
         self.request("/v1/terminal/status", "POST", "test-ea-token", {
             "login": "123456", "connected": True, "trading_allowed": True,
             "message": "MT5 login successful", "server": "DerivSVG-Server-02",
@@ -1625,7 +1748,7 @@ class BridgeTests(unittest.TestCase):
         with patch.object(bridge, "LAUNCH_VERIFY_DELAY_SEC", 0), \
              patch.object(bridge.tm, "stop_account_terminal") as stop, \
              patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure, \
-             patch.object(bridge.tm, "running_logins", return_value={"123456"}):
+             patch.object(bridge.tm, "running_logins", return_value={"123456", "987654"}):
             status, body = self.request("/v1/accounts/123456/restart", "POST", BRIDGE_KEY)
         self.assertEqual(status, 200, body)
         stop.assert_called_once()
@@ -1659,6 +1782,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_funds_check_backs_off_accounts_that_never_report(self):
         self.provision(login="123456")
+        self.set_mentor_ready("123456")
         with bridge.db_session() as db:
             db.execute("UPDATE accounts SET asleep=1,updated_at=? WHERE login='123456'",
                        (time.time() - 10_000,))
@@ -1756,6 +1880,7 @@ class BridgeTests(unittest.TestCase):
     def test_restart_dark_restarts_only_stale_accounts(self):
         self.provision(login="111111")
         self.provision(login="222222")
+        self.set_mentor_ready("111111", "222222")
         self._report_balance("111111", 100.0)
         self._report_balance("222222", 100.0)
         with bridge.db_session() as db:
@@ -1766,7 +1891,7 @@ class BridgeTests(unittest.TestCase):
             previous = db.execute(
                 "SELECT last_seen FROM terminal_status WHERE login='222222'"
             ).fetchone()["last_seen"]
-        with patch.object(bridge.tm, "running_logins", return_value={"111111"}), \
+        with patch.object(bridge.tm, "running_logins", return_value={"111111", "987654"}), \
              patch.object(bridge.tm, "stop_account_terminal") as stop, \
              patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure:
             result = bridge.restart_dark_terminals()
@@ -1940,6 +2065,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_woken_sleeper_with_dust_balance_is_paused_again(self):
         self.provision(login="123456")
+        self.set_mentor_ready("123456")
         with bridge.db_session() as db:
             db.execute("UPDATE accounts SET asleep=1,updated_at=? WHERE login='123456'",
                        (time.time() - 10_000,))
