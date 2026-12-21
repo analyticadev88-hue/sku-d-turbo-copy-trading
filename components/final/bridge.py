@@ -661,9 +661,20 @@ def reset_terminal_statuses_on_boot() -> None:
 
 _deferred_student_launches = threading.Event()
 
+# Auto-recovery backoff for terminals whose process dies shortly after launch.
+# Configurable via SKUD_LAUNCH_BACKOFF_SEC (default 10 minutes).
+LAUNCH_BACKOFF_SEC = float(os.environ.get("SKUD_LAUNCH_BACKOFF_SEC", "600") or "600")
+_recent_auto_launches: dict[str, float] = {}
+REQUIRE_MENTOR_READY = os.environ.get("SKUD_REQUIRE_MENTOR_READY", "0").strip().lower() in {"1", "true", "yes"}
+
 
 def _mentor_readiness_error(account: dict | sqlite3.Row, running: set[str] | None = None,
                             now: float | None = None) -> str | None:
+    # Mentor-first boot order is always kept, but blocking student launches on
+    # mentor heartbeat freshness is opt-in: a dead mentor slot must never
+    # lock the rest of the copy fleet out of trading.
+    if not REQUIRE_MENTOR_READY:
+        return None
     if str(account["role"] or "student") != "student":
         return None
     mentor_id = str(account["mentor_id"] or "")
@@ -733,9 +744,11 @@ def reconcile_missing_terminals() -> dict:
             f"ORDER BY CASE WHEN role='mentor' THEN 0 ELSE 1 END, created_at {_boot_order()}"
         ).fetchall()
     results = []
+    now = time.time()
     for row in rows:
         login = row["login"]
         if login in running:
+            _recent_auto_launches.pop(login, None)
             results.append({"login": login, "status": "already_running"})
             continue
         readiness_error = _mentor_readiness_error(row, running=running)
@@ -746,7 +759,18 @@ def reconcile_missing_terminals() -> dict:
                 "message": f"Student terminal launch blocked: {readiness_error}",
             })
             continue
+        last_attempt = _recent_auto_launches.get(login, 0.0)
+        if now - last_attempt < LAUNCH_BACKOFF_SEC:
+            retry_in = int(LAUNCH_BACKOFF_SEC - (now - last_attempt))
+            results.append({
+                "login": login,
+                "status": "backoff",
+                "message": f"Terminal exited after its last auto-launch; retrying in {retry_in}s.",
+            })
+            continue
         ok, message = _ensure_account_terminal(row, running=running)
+        if ok:
+            _recent_auto_launches[login] = now
         if not ok:
             status = "failed"
         elif "already running" in message:
@@ -895,7 +919,10 @@ def _deferred_student_launch_loop() -> None:
     while True:
         if not _deferred_student_launches.wait(timeout=60):
             continue
-        time.sleep(15)
+        # Clear before waiting so a still-unready mentor produces a calm
+        # one-minute recovery pass instead of a 15-second relaunch storm.
+        _deferred_student_launches.clear()
+        time.sleep(60)
         try:
             result = reconcile_missing_terminals()
         except RuntimeError as error:

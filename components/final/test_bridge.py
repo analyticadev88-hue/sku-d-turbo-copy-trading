@@ -98,6 +98,8 @@ class BridgeTests(unittest.TestCase):
         bridge._restart_dark_active = False
         bridge._auth_fail_log_at.clear()
         bridge._deferred_student_launches.clear()
+        bridge._recent_auto_launches.clear()
+        bridge.REQUIRE_MENTOR_READY = False
         bridge._boot_launches_complete.clear()
 
     def test_database_schema_is_initialized_once_per_path(self):
@@ -151,7 +153,31 @@ class BridgeTests(unittest.TestCase):
             })
             self.assertEqual(status, 200)
 
+    def test_students_launch_and_restart_independently_by_default(self):
+        # Mentor terminal is not running and never heartbeated.
+        with bridge.db_session() as db:
+            db.execute(
+                "INSERT INTO mentors(mentor_id,mentor_name,login,server,token_hash,is_active,created_at,updated_at) "
+                "VALUES('mentor-skud-01','SkudTurbo','987654','OtherBroker-Demo','',1,?,?)",
+                (time.time(), time.time()),
+            )
+        with patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")):
+            status, body = self.provision(login="123456", mentor_id="mentor-skud-01")
+        self.assertEqual(status, 200, body)
+        self.assertTrue(json.loads(body)["launched"])
+        self.assertFalse(json.loads(body).get("deferred", False))
+
+        self.fake_running.add("123456")
+        with patch.object(bridge.tm, "running_logins", return_value={"123456"}), \
+             patch.object(bridge.tm, "stop_account_terminal"), \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")), \
+             patch.object(bridge, "LAUNCH_VERIFY_DELAY_SEC", 0):
+            status, body = self.request("/v1/accounts/123456/restart", "POST", BRIDGE_KEY)
+        self.assertEqual(status, 200, body)
+        self.assertTrue(json.loads(body)["launched"])
+
     def test_student_terminal_waits_for_running_connected_mentor_with_balance(self):
+        bridge.REQUIRE_MENTOR_READY = True
         self.set_mentor_ready(report_status=False)
         with patch.object(bridge.tm, "ensure_terminal") as ensure:
             status, body = self.provision(login="123456", mentor_id="mentor-skud-01")
@@ -192,6 +218,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(ensure.call_args.args[0]["login"], "123456")
 
     def test_student_restart_is_rejected_without_stopping_it_when_mentor_is_offline(self):
+        bridge.REQUIRE_MENTOR_READY = True
         self.set_mentor_ready(report_status=False)
         self.provision(login="123456", mentor_id="mentor-skud-01")
         self.fake_running.add("123456")
@@ -205,6 +232,7 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(bridge._deferred_student_launches.is_set())
 
     def test_force_refresh_preserves_running_students_when_mentor_is_unready(self):
+        bridge.REQUIRE_MENTOR_READY = True
         self.set_mentor_ready(report_status=False)
         self.provision(login="123456", mentor_id="mentor-skud-01")
         mentor_folder = self._folder_of("987654")["folder_path"]
@@ -1706,6 +1734,33 @@ class BridgeTests(unittest.TestCase):
         launched = [item["login"] for item in result["results"]]
         self.assertEqual(launched, ["987654", "111111"])
         ensure.assert_called_once()
+
+    def test_reconcile_backs_off_terminal_that_dies_after_launch(self):
+        self.provision(login="123456")
+        self.set_mentor_ready("123456")
+        with patch.object(bridge.tm, "running_logins", return_value={"987654"}), \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure:
+            first = bridge.reconcile_missing_terminals()
+            self.assertEqual(first["launch_requested"], 1)
+            # Process died before it was ever seen running: do not relaunch.
+            ensure.reset_mock()
+            second = bridge.reconcile_missing_terminals()
+            self.assertEqual(second["launch_requested"], 0)
+            self.assertEqual([r["status"] for r in second["results"] if r["login"] == "123456"], ["backoff"])
+            ensure.assert_not_called()
+
+        # Once the backoff window passes, recovery tries again.
+        bridge._recent_auto_launches["123456"] = time.time() - bridge.LAUNCH_BACKOFF_SEC - 1
+        with patch.object(bridge.tm, "running_logins", return_value={"987654"}), \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure:
+            third = bridge.reconcile_missing_terminals()
+        self.assertEqual(third["launch_requested"], 1)
+        ensure.assert_called_once()
+
+        # A terminal seen running clears its backoff, so a later crash recovers fast.
+        with patch.object(bridge.tm, "running_logins", return_value={"987654", "123456"}):
+            bridge.reconcile_missing_terminals()
+        self.assertNotIn("123456", bridge._recent_auto_launches)
 
     def test_launch_endpoint_wakes_a_sleeping_account(self):
         self.provision(login="123456")
