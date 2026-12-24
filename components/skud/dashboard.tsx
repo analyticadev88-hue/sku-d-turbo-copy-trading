@@ -48,13 +48,26 @@ function greetingForHour(hour: number) {
   return 'Good evening'
 }
 
+function balanceFreshness(updatedAt: number | null | undefined) {
+  if (typeof updatedAt !== 'number' || !Number.isFinite(updatedAt)) return 'Update time unavailable'
+  const ageSeconds = Math.max(0, Math.floor(Date.now() / 1000 - updatedAt))
+  if (ageSeconds < 60) return 'Updated just now'
+  if (ageSeconds < 3600) return `Updated ${Math.floor(ageSeconds / 60)}m ago`
+  if (ageSeconds < 86400) return `Updated ${Math.floor(ageSeconds / 3600)}h ago`
+  return `Last updated ${new Date(updatedAt * 1000).toLocaleDateString()}`
+}
+
 type DashboardProps = { preview?: boolean; membershipExpiresAt?: string }
 type Tab = 'home' | 'profile'
 type LiveMt5Account = { login: string; server: string; statusToken: string }
 type Mt5Status = {
   terminal_connected?: boolean
+  last_ea_connected?: boolean
+  mt5_login_confirmed?: boolean
+  copying_ready?: boolean | null
   balance?: number
   currency?: string
+  balance_source?: string
   message?: string
   state?: string
   balance_updated_at?: number | null
@@ -96,20 +109,23 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
 
   const greeting = greetingForHour(new Date().getHours())
   const firstName = preview ? 'Skud' : username || firstNameFromEmail(userEmail)
-  const hasConfirmedBalance = Boolean(
-    liveStatus?.terminal_connected && typeof liveStatus.balance === 'number',
-  )
-  const loginInvalid = liveStatus?.state === 'login_unverified' || liveStatus?.state === 'server_mismatch'
-  const statusLabel = preview || !accountConnected ? 'Connected'
-    : loginInvalid ? 'Invalid account'
-    : liveStatus?.state === 'connected' || hasConfirmedBalance ? 'Connected'
+  const mt5LoginConfirmed = liveStatus?.mt5_login_confirmed ??
+    (liveStatus?.terminal_connected === true || liveStatus?.state === 'connected')
+  const copyingReady = liveStatus?.copying_ready ??
+    (liveStatus?.state === 'connected' ? true : undefined)
+  const connectionConfirmed = mt5LoginConfirmed || liveStatus?.last_ea_connected === true
+  const statusLabel = preview ? 'Preview'
     : liveStatus?.state === 'sleeping' ? 'Paused'
+    : liveStatus?.state === 'server_mismatch' ? 'Check MT5 server'
+    : connectionConfirmed || copyingReady === true ? 'Connected'
     : liveStatus?.state === 'disconnected' ? 'Reconnecting…'
-    : liveStatus?.state === 'not_confirmed' ? 'Not confirmed'
+    : liveStatus?.state === 'login_unverified' ? 'Login not confirmed'
     : 'Checking…'
-  const statusColor = statusLabel === 'Connected' ? 'text-[#4bb543]'
-    : statusLabel === 'Invalid account' ? 'text-[#e52f49]'
-    : 'text-amber-400'
+  const statusColor = statusLabel === 'Connected' || statusLabel === 'Preview'
+    ? 'text-[#4bb543]'
+    : statusLabel === 'Check MT5 server'
+      ? 'text-[#e52f49]'
+      : 'text-amber-400'
 
   useEffect(() => {
     if (preview) return
@@ -156,14 +172,7 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
             return
           }
         } else if (active) {
-          setLiveStatus((previousStatus) => {
-            const wasConfirmedConnected = previousStatus?.terminal_connected === true ||
-              previousStatus?.state === 'connected'
-            if (wasConfirmedConnected && result.state === 'not_confirmed') {
-              return previousStatus
-            }
-            return result
-          })
+          setLiveStatus(result)
           setStatusRefreshError(null)
         }
       } catch (error) {
@@ -180,9 +189,16 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
 
     refreshStatusRef.current = refreshStatus
     void refreshStatus()
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === 'visible') void refreshStatus()
+    }
+    const interval = window.setInterval(refreshWhenVisible, 15_000)
+    document.addEventListener('visibilitychange', refreshWhenVisible)
     return () => {
       active = false
       stopped = true
+      window.clearInterval(interval)
+      document.removeEventListener('visibilitychange', refreshWhenVisible)
       if (refreshStatusRef.current === refreshStatus) refreshStatusRef.current = null
     }
   }, [liveAccount])
@@ -369,7 +385,16 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
               <div className="flex justify-between gap-4 py-3"><dt className="text-white/50">Login</dt><dd className="font-mono font-semibold">{preview ? '345643' : liveAccount?.login ?? 'Not connected'}</dd></div>
               <div className="flex justify-between gap-4 py-3"><dt className="text-white/50">Server</dt><dd className="font-semibold">{preview ? 'Deriv-Demo' : liveAccount?.server ?? '—'}</dd></div>
               <div className="flex justify-between gap-4 py-3"><dt className="text-white/50">Connection</dt><dd className="max-w-[65%] text-right font-semibold text-primary">{preview ? 'Preview only' : statusLabel}</dd></div>
-              <div className="flex justify-between gap-4 py-3"><dt className="text-white/50">Balance</dt><dd className="font-semibold">{preview ? '10,000.00 USD' : typeof liveStatus?.balance === 'number' ? `${liveStatus.balance.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${liveStatus.currency}` : '—'}</dd></div>
+              <div className="flex justify-between gap-4 py-3"><dt className="text-white/50">Balance</dt><dd className="font-semibold">{preview ? '10,000.00 USD' : typeof liveStatus?.balance === 'number' ? `${liveStatus.balance.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${liveStatus.currency}` : 'Waiting for first verified balance'}</dd></div>
+              {!preview && typeof liveStatus?.balance === 'number' && (
+                <div className="flex justify-between gap-4 py-3">
+                  <dt className="text-white/50">Balance update</dt>
+                  <dd className="text-right font-semibold">
+                    {balanceFreshness(liveStatus.balance_updated_at)}
+                    {liveStatus.balance_source === 'mt5_probe' && ' · MT5 check'}
+                  </dd>
+                </div>
+              )}
             </dl>
           </div>
           <button
@@ -473,7 +498,7 @@ function HomeView({
       <section aria-label="MT5 account" className="relative z-10 -mt-5 flex flex-1 flex-col gap-4 rounded-t-[28px] bg-[#0b0b0d] px-4 pb-5 pt-5 text-white sm:rounded-t-[34px] sm:px-8 sm:gap-5">
         <div className="flex items-center justify-between gap-3">
           <div>
-            <p className="text-[9px] font-extrabold uppercase tracking-[0.18em] text-white/45">{preview ? 'Preview account' : accountConnected ? 'MT5 connected' : 'Account access'}</p>
+            <p className="text-[9px] font-extrabold uppercase tracking-[0.18em] text-white/45">{preview ? 'Preview account' : accountConnected ? 'Account linked' : 'Account access'}</p>
             <p className="mt-1 text-sm font-bold text-white">{accountConnected ? 'Your Deriv MT5' : 'Sign in to Deriv MT5'}</p>
           </div>
         </div>
@@ -483,9 +508,15 @@ function HomeView({
               <div>
                 <p className="text-[8px] font-extrabold uppercase tracking-[0.15em] text-white/40">Status</p>
                 <p className={`mt-1 text-2xl font-extrabold ${statusColor}`}>{statusLabel}</p>
-                {statusLabel === 'Connected' && !preview && typeof liveStatus?.balance === 'number' && (
+                {!preview && typeof liveStatus?.balance === 'number' && (
                   <p className="mt-1 text-sm font-bold text-white/70">
                     {liveStatus.balance.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} {liveStatus.currency}
+                  </p>
+                )}
+                {!preview && typeof liveStatus?.balance === 'number' && (
+                  <p className="mt-1 text-[9px] text-white/40">
+                    Last known · {balanceFreshness(liveStatus.balance_updated_at)}
+                    {liveStatus.balance_source === 'mt5_probe' && ' · MT5 read-only check'}
                   </p>
                 )}
               </div>
@@ -514,10 +545,10 @@ function HomeView({
             {accountConnected ? <button type="button" onClick={onSignOut} disabled={disconnecting} className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-sm border border-white/15 px-3 text-[9px] font-extrabold uppercase tracking-[0.08em] text-white/75 transition-colors hover:border-primary/50 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:opacity-60"><LogOut className="size-3.5" aria-hidden="true" />{disconnecting ? 'Disconnecting…' : 'Disconnect'}</button> : <button type="button" onClick={onConnect} className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-sm bg-primary px-3 text-[9px] font-extrabold uppercase tracking-[0.08em] text-white transition-colors hover:bg-primary/85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">Sign in <ArrowRight className="size-3.5" aria-hidden="true" /></button>}
           </div>
         </div>
-        {accountConnected && (preview || statusLabel === 'Connected') && <p className="mt-3 px-1 text-[9px] leading-relaxed text-white/40">{preview ? 'Preview account details only. Not connected to a broker.' : 'MT5 connected'}</p>}
-        {accountConnected && !preview && (statusRefreshError || (statusLabel !== 'Connected' && liveStatus?.message)) && (
-          <p role={statusRefreshError ? 'status' : undefined} className={`mt-2 px-1 text-[9px] leading-relaxed ${statusLabel === 'Invalid account' ? 'text-[#e52f49]' : 'text-amber-400/90'}`}>
-            {statusRefreshError ?? liveStatus?.message}
+        {accountConnected && preview && <p className="mt-3 px-1 text-[9px] leading-relaxed text-white/40">Preview account details only. Not connected to a broker.</p>}
+        {accountConnected && !preview && statusRefreshError && (
+          <p role={statusRefreshError ? 'status' : undefined} className={`mt-2 px-1 text-[9px] leading-relaxed ${statusLabel === 'Check MT5 server' ? 'text-[#e52f49]' : 'text-amber-400/90'}`}>
+            {statusRefreshError}
           </p>
         )}
         {accountConnected && !preview && statusLabel === 'Paused' && liveAccount && (
