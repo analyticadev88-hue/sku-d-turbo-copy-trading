@@ -58,6 +58,10 @@ export async function GET(request: Request) {
           is_active: Boolean(account.is_active),
           terminal_running: Boolean(account.terminal_running),
           ea_connected: Boolean(account.ea_connected),
+          mt5_login_confirmed: Boolean(account.mt5_login_confirmed),
+          probe_confirmed: Boolean(account.probe_confirmed),
+          probe_checked_at:
+            typeof account.probe_checked_at === 'number' ? account.probe_checked_at : null,
           state: String(account.state ?? 'starting'),
           trading_allowed: account.trading_allowed ?? null,
           copying_ready: account.copying_ready ?? null,
@@ -67,6 +71,7 @@ export async function GET(request: Request) {
           balance: typeof account.balance === 'number' ? account.balance : null,
           balance_updated_at:
             typeof account.balance_updated_at === 'number' ? account.balance_updated_at : null,
+          balance_source: account.balance_source === 'mt5_probe' ? 'mt5_probe' : account.balance_source === 'ea' ? 'ea' : null,
           currency: String(account.currency ?? ''),
           message: String(account.message ?? ''),
           clientEmail: linked?.user.email ?? null,
@@ -83,10 +88,14 @@ export async function GET(request: Request) {
         is_active: false,
         terminal_running: false,
         ea_connected: false,
+        mt5_login_confirmed: false,
+        probe_confirmed: false,
+        probe_checked_at: null,
         state: linked.provisioningError ? 'provisioning_error' : 'not_registered',
         last_seen: null,
         balance: null,
         balance_updated_at: null,
+        balance_source: null,
         currency: '',
         message: linked.provisioningError
           ?? 'This client account is linked in SkuD but is not registered on the MT5 bridge.',

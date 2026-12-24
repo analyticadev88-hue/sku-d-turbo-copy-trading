@@ -101,6 +101,7 @@ class BridgeTests(unittest.TestCase):
         bridge._auth_fail_log_at.clear()
         bridge._deferred_student_launches.clear()
         bridge._recent_auto_launches.clear()
+        bridge._auto_launch_failures.clear()
         bridge.REQUIRE_MENTOR_READY = False
         bridge._boot_launches_complete.clear()
         with bridge._health_snapshot_lock:
@@ -794,6 +795,42 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertTrue(json.loads(body)["accounts"][0]["terminal_running"])
         running.assert_called_once_with(ttl=0)
+
+    def test_accounts_expose_mt5_checker_confirmation_without_ea_heartbeat(self):
+        self.provision()
+        checked_at = time.time()
+        with bridge.db_session() as db:
+            db.execute(
+                "INSERT INTO mt5_probe_balance(login,balance,currency,server,checked_at) "
+                "VALUES('123456',125.5,'USD','DerivSVG-Server-02',?)",
+                (checked_at,),
+            )
+        with patch.object(bridge.tm, "running_logins", return_value={"123456"}):
+            status, body = self.request("/v1/accounts", token=BRIDGE_KEY)
+
+        account = json.loads(body)["accounts"][0]
+        self.assertEqual(status, 200)
+        self.assertTrue(account["mt5_login_confirmed"])
+        self.assertTrue(account["probe_confirmed"])
+        self.assertFalse(account["ea_connected"])
+        self.assertFalse(account["copying_ready"])
+        self.assertEqual(account["balance"], 125.5)
+        self.assertEqual(account["balance_source"], "mt5_probe")
+        self.assertEqual(account["state"], "copier_delayed")
+        self.assertIn("Copying is not confirmed", account["message"])
+
+    def test_never_heartbeating_stopped_account_explains_probe_cannot_confirm(self):
+        self.provision()
+        with patch.object(bridge.tm, "running_logins", return_value=set()):
+            status, body = self.request("/v1/accounts", token=BRIDGE_KEY)
+
+        account = json.loads(body)["accounts"][0]
+        self.assertEqual(status, 200)
+        self.assertEqual(account["state"], "terminal_not_running")
+        self.assertFalse(account["mt5_login_confirmed"])
+        self.assertFalse(account["probe_confirmed"])
+        self.assertIsNone(account["balance"])
+        self.assertIn("checker cannot verify", account["message"])
 
     def test_start_reconciliation_in_background_uses_daemon_worker(self):
         with patch.object(bridge, "reconcile_on_boot") as reconcile:
@@ -1910,11 +1947,29 @@ class BridgeTests(unittest.TestCase):
             third = bridge.reconcile_missing_terminals()
         self.assertEqual(third["launch_requested"], 1)
         ensure.assert_called_once()
+        self.assertEqual(bridge._auto_launch_failures["123456"], 1)
 
-        # A terminal seen running clears its backoff, so a later crash recovers fast.
+        # Seeing a process without a fresh heartbeat does not clear its retry history.
+        with patch.object(bridge.tm, "running_logins", return_value={"987654", "123456"}):
+            bridge.reconcile_missing_terminals()
+        self.assertIn("123456", bridge._recent_auto_launches)
+        self.assertEqual(bridge._auto_launch_failures["123456"], 1)
+
+        with patch.object(bridge.tm, "running_logins", return_value={"987654"}), \
+             patch.object(bridge.tm, "ensure_terminal", return_value=(True, "launched")) as ensure:
+            still_backing_off = bridge.reconcile_missing_terminals()
+        self.assertEqual(
+            [r["status"] for r in still_backing_off["results"] if r["login"] == "123456"],
+            ["backoff"],
+        )
+        ensure.assert_not_called()
+
+        # Only a fresh EA heartbeat resets the accumulated failures.
+        self._report_balance("123456", 100)
         with patch.object(bridge.tm, "running_logins", return_value={"987654", "123456"}):
             bridge.reconcile_missing_terminals()
         self.assertNotIn("123456", bridge._recent_auto_launches)
+        self.assertNotIn("123456", bridge._auto_launch_failures)
 
     def test_launch_endpoint_wakes_a_sleeping_account(self):
         self.provision(login="123456")

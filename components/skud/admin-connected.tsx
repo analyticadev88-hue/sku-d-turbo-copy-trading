@@ -11,8 +11,12 @@ type ConnectedAccount = {
   is_active: boolean
   terminal_running: boolean
   ea_connected: boolean
+  mt5_login_confirmed: boolean
+  probe_confirmed: boolean
+  probe_checked_at: number | null
   copying_ready?: boolean | null
   balance: number | null
+  balance_source: 'ea' | 'mt5_probe' | null
   currency: string
   last_seen: number | null
   message?: string
@@ -377,17 +381,23 @@ export function AdminConnected() {
                   </span>
                 )}
               </div>
-              <div className="mt-3 grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
+              <div className="mt-3 grid grid-cols-2 gap-2 text-xs sm:grid-cols-5">
                 <p className={account.terminal_running ? 'text-[#4bb543]' : 'text-amber-300'}>
                   <span className="block text-[9px] font-extrabold uppercase tracking-[0.1em] text-white/40">MT5</span>
                   {account.terminal_running ? 'Running' : 'Not running'}
+                </p>
+                <p className={account.mt5_login_confirmed ? 'text-[#4bb543]' : 'text-amber-300'}>
+                  <span className="block text-[9px] font-extrabold uppercase tracking-[0.1em] text-white/40">Broker login</span>
+                  {account.ea_connected ? 'EA confirmed' : account.probe_confirmed ? 'Checker confirmed' : 'Not confirmed'}
                 </p>
                 <p className={account.copying_ready === true ? 'text-[#4bb543]' : 'text-amber-300'}>
                   <span className="block text-[9px] font-extrabold uppercase tracking-[0.1em] text-white/40">Copier</span>
                   {account.copying_ready === true ? 'Ready' : account.copying_ready === false ? 'Not ready' : 'Unconfirmed'}
                 </p>
                 <p className={(account.balance ?? 0) > 0 ? 'text-white' : 'text-white/50'}>
-                  <span className="block text-[9px] font-extrabold uppercase tracking-[0.1em] text-white/40">Balance</span>
+                  <span className="block text-[9px] font-extrabold uppercase tracking-[0.1em] text-white/40">
+                    {account.balance_source === 'mt5_probe' ? 'Balance · checker' : 'Balance'}
+                  </span>
                   {balance}
                 </p>
                 <p className={account.ea_connected ? 'text-white' : 'text-white/50'}>

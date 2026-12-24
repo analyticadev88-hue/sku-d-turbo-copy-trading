@@ -685,10 +685,13 @@ def reset_terminal_statuses_on_boot() -> None:
 
 _deferred_student_launches = threading.Event()
 
-# Auto-recovery backoff for terminals whose process dies shortly after launch.
+# Auto-recovery backoff for terminals that exit without sending a fresh EA
+# heartbeat. Repeated failures increase the delay, capped at one hour.
 # Configurable via SKUD_LAUNCH_BACKOFF_SEC (default 10 minutes).
 LAUNCH_BACKOFF_SEC = float(os.environ.get("SKUD_LAUNCH_BACKOFF_SEC", "600") or "600")
+MAX_LAUNCH_BACKOFF_SEC = 3600.0
 _recent_auto_launches: dict[str, float] = {}
+_auto_launch_failures: dict[str, int] = {}
 REQUIRE_MENTOR_READY = os.environ.get("SKUD_REQUIRE_MENTOR_READY", "0").strip().lower() in {"1", "true", "yes"}
 
 
@@ -764,7 +767,10 @@ def reconcile_missing_terminals() -> dict:
     running = tm.running_logins(ttl=0)
     with db_session() as db:
         rows = db.execute(
-            "SELECT * FROM accounts WHERE is_active=1 AND asleep=0 "
+            "SELECT a.*,ts.connected AS heartbeat_connected,ts.last_seen AS heartbeat_last_seen,"
+            "ts.server AS heartbeat_server FROM accounts a "
+            "LEFT JOIN terminal_status ts ON ts.login=a.login "
+            "WHERE a.is_active=1 AND a.asleep=0 "
             f"ORDER BY CASE WHEN role='mentor' THEN 0 ELSE 1 END, created_at {_boot_order()}"
         ).fetchall()
     results = []
@@ -772,7 +778,19 @@ def reconcile_missing_terminals() -> dict:
     for row in rows:
         login = row["login"]
         if login in running:
-            _recent_auto_launches.pop(login, None)
+            heartbeat_age = (
+                now - row["heartbeat_last_seen"]
+                if row["heartbeat_last_seen"] is not None else None
+            )
+            heartbeat_fresh = (
+                row["heartbeat_connected"]
+                and row["heartbeat_server"] == row["server"]
+                and heartbeat_age is not None
+                and 0 <= heartbeat_age < HEARTBEAT_STALE_SEC
+            )
+            if heartbeat_fresh:
+                _recent_auto_launches.pop(login, None)
+                _auto_launch_failures.pop(login, None)
             results.append({"login": login, "status": "already_running"})
             continue
         readiness_error = _mentor_readiness_error(row, running=running)
@@ -784,17 +802,31 @@ def reconcile_missing_terminals() -> dict:
             })
             continue
         last_attempt = _recent_auto_launches.get(login, 0.0)
-        if now - last_attempt < LAUNCH_BACKOFF_SEC:
-            retry_in = int(LAUNCH_BACKOFF_SEC - (now - last_attempt))
+        failures = _auto_launch_failures.get(login, 0)
+        backoff = min(
+            max(0.0, LAUNCH_BACKOFF_SEC) * (2 ** min(failures, 10)),
+            MAX_LAUNCH_BACKOFF_SEC,
+        )
+        if last_attempt and now - last_attempt < backoff:
+            retry_in = int(backoff - (now - last_attempt))
             results.append({
                 "login": login,
                 "status": "backoff",
                 "message": f"Terminal exited after its last auto-launch; retrying in {retry_in}s.",
             })
             continue
+        if last_attempt:
+            failures += 1
+            _auto_launch_failures[login] = failures
+            LOG.warning(
+                "Auto-recovery retry %d for login %s after no fresh EA heartbeat; "
+                "the next retry delay increases up to %d minutes.",
+                failures,
+                login,
+                int(MAX_LAUNCH_BACKOFF_SEC // 60),
+            )
         ok, message = _ensure_account_terminal(row, running=running)
-        if ok:
-            _recent_auto_launches[login] = now
+        _recent_auto_launches[login] = now
         if not ok:
             status = "failed"
         elif "already running" in message:
@@ -1280,8 +1312,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     "ts.last_seen AS heartbeat_last_seen,ts.message AS heartbeat_message,"
                     "ts.server AS heartbeat_server,ts.balance AS heartbeat_balance,"
                     "ts.balance_updated_at AS heartbeat_balance_updated_at,"
-                    "ts.currency AS heartbeat_currency,ts.margin_mode AS heartbeat_margin_mode "
+                    "ts.currency AS heartbeat_currency,ts.margin_mode AS heartbeat_margin_mode,"
+                    "p.balance AS probe_balance,p.currency AS probe_currency,"
+                    "p.server AS probe_server,p.checked_at AS probe_checked_at "
                     "FROM accounts a LEFT JOIN terminal_status ts ON ts.login=a.login "
+                    "LEFT JOIN mt5_probe_balance p ON p.login=a.login "
                     "ORDER BY a.created_at"
                 ).fetchall()
                 accounts = []
@@ -1294,6 +1329,18 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     reported_server = row["heartbeat_server"] or ""
                     margin_mode = row["heartbeat_margin_mode"] or ""
                     mode_known = margin_mode in {"hedging", "netting", "exchange"}
+                    terminal_running = row["login"] in running
+                    probe_age = (
+                        now - row["probe_checked_at"]
+                        if row["probe_checked_at"] is not None else None
+                    )
+                    probe_fresh = bool(
+                        row["is_active"]
+                        and not row["asleep"]
+                        and probe_age is not None
+                        and 0 <= probe_age < PROBE_FRESH_SEC
+                        and (row["probe_server"] or "").casefold() == row["server"].casefold()
+                    )
                     connected = bool(
                         row["heartbeat_connected"]
                         and heartbeat_fresh
@@ -1326,6 +1373,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     elif connected:
                         state = "connected"
                         message = row["heartbeat_message"] or "MT5 login confirmed."
+                    elif probe_fresh:
+                        state = "copier_delayed"
+                        message = (
+                            "MT5 login and balance were confirmed by the read-only checker, "
+                            "but the SkuD copier heartbeat is missing. Copying is not confirmed."
+                        )
                     elif row["heartbeat_ever_connected"]:
                         state = "disconnected"
                         message = "MT5 was connected before but has no recent broker connection."
@@ -1340,10 +1393,22 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         state = "starting"
                         message = "Waiting for MT5 to confirm the broker login."
                     if (
+                        row["is_active"]
+                        and not row["asleep"]
+                        and not terminal_running
+                        and not probe_fresh
+                        and row["role"] == "student"
+                    ):
+                        state = "terminal_not_running"
+                        message = (
+                            "MT5 terminal is not running. The read-only checker cannot verify the broker login "
+                            "until the terminal starts."
+                        )
+                    if (
                         row["role"] == "student"
                         and row["is_active"]
                         and not row["asleep"]
-                        and row["login"] not in running
+                        and not terminal_running
                     ):
                         readiness_error = _mentor_readiness_error(row, running=running, now=now)
                         if readiness_error:
@@ -1358,6 +1423,31 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         connected and trading_allowed and margin_mode == "hedging"
                         if mode_known else None
                     )
+                    use_probe_balance = bool(
+                        probe_fresh
+                        and (
+                            row["heartbeat_balance_updated_at"] is None
+                            or row["probe_checked_at"] > row["heartbeat_balance_updated_at"]
+                        )
+                    )
+                    balance = (
+                        float(row["probe_balance"])
+                        if use_probe_balance
+                        else float(row["heartbeat_balance"])
+                        if row["heartbeat_balance_updated_at"] is not None
+                        or row["heartbeat_currency"]
+                        else None
+                    )
+                    balance_updated_at = (
+                        row["probe_checked_at"]
+                        if use_probe_balance
+                        else row["heartbeat_balance_updated_at"]
+                    )
+                    currency = (
+                        row["probe_currency"]
+                        if use_probe_balance
+                        else row["heartbeat_currency"] or ""
+                    )
                     accounts.append({
                         "login": row["login"],
                         "server": row["server"],
@@ -1368,22 +1458,21 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         "max_positions": row["max_positions"],
                         "asleep": bool(row["asleep"]),
                         "role": row["role"],
-                        "terminal_running": row["login"] in running,
+                        "terminal_running": terminal_running,
                         "ea_connected": connected,
+                        "mt5_login_confirmed": connected or probe_fresh,
+                        "probe_confirmed": probe_fresh,
+                        "probe_checked_at": row["probe_checked_at"] if probe_fresh else None,
                         "state": state,
                         "trading_allowed": trading_allowed,
                         "copying_ready": copying_ready,
                         "margin_mode": margin_mode,
                         "reported_server": reported_server,
                         "last_seen": row["heartbeat_last_seen"],
-                        "balance": (
-                            float(row["heartbeat_balance"])
-                            if row["heartbeat_balance_updated_at"] is not None
-                            or row["heartbeat_currency"]
-                            else None
-                        ),
-                        "balance_updated_at": row["heartbeat_balance_updated_at"],
-                        "currency": row["heartbeat_currency"] or "",
+                        "balance": balance,
+                        "balance_updated_at": balance_updated_at,
+                        "balance_source": "mt5_probe" if use_probe_balance else "ea" if balance is not None else None,
+                        "currency": currency,
                         "message": message,
                     })
             return self._send(200, {"accounts": accounts})
@@ -2102,7 +2191,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     db.execute("UPDATE accounts SET asleep=0,updated_at=? WHERE login=?", (time.time(), login))
                 _check_failures.pop(login, None)
                 _next_check_at.pop(login, None)
-                LOG.info("Login %s restarted by operator — fresh terminal and EA.", login)
+                LOG.info(
+                    "Login %s restarted by operator — terminal process survived launch check; "
+                    "waiting for a fresh EA heartbeat.",
+                    login,
+                )
             return self._send(200 if ok else 503, {"login": login, "launched": ok, "message": message})
         match = re.fullmatch(r"/v1/accounts/(\d{4,20})/deactivate", parsed.path)
         if match:
