@@ -47,6 +47,7 @@ class BridgeTests(unittest.TestCase):
             patch.object(bridge.tm, "assign_slot", fake_assign_slot),
             patch.object(bridge.tm, "ensure_terminal", lambda account: (True, "launched")),
             patch.object(bridge.tm, "running_logins", lambda ttl=10.0: set(cls.fake_running)),
+            patch.object(bridge.tm, "cached_running_logins", lambda max_age=60.0: set(cls.fake_running)),
         ]
         for item in cls.patches:
             item.start()
@@ -90,6 +91,7 @@ class BridgeTests(unittest.TestCase):
             db.execute("DELETE FROM trade_events")
             db.execute("DELETE FROM mentors")
             db.execute("DELETE FROM accounts")
+            db.execute("DELETE FROM mt5_probe_balance")
         bridge._zero_since.clear()
         bridge._last_woken_login = None
         bridge._last_woken_at = 0.0
@@ -101,6 +103,14 @@ class BridgeTests(unittest.TestCase):
         bridge._recent_auto_launches.clear()
         bridge.REQUIRE_MENTOR_READY = False
         bridge._boot_launches_complete.clear()
+        with bridge._health_snapshot_lock:
+            bridge._health_snapshot = None
+            bridge._health_running_terminals = None
+            bridge._health_duplicate_managed_slots = None
+            bridge._health_terminal_scan_ok = None
+            bridge._health_terminal_sampled_at = None
+            bridge._health_last_process_scan = 0.0
+        bridge._system_times_previous = None
 
     def test_database_schema_is_initialized_once_per_path(self):
         path = Path(self.temp_dir.name) / "initialized-once.sqlite3"
@@ -712,13 +722,17 @@ class BridgeTests(unittest.TestCase):
         payload = json.loads(body)
         self.assertEqual(status, 200)
         self.assertFalse(payload["terminal_connected"])
+        self.assertTrue(payload["last_ea_connected"])
+        self.assertEqual(payload["state"], "heartbeat_delayed")
         self.assertEqual(payload["last_seen"], previous)
         with bridge.db_session() as db:
             row = db.execute(
-                "SELECT connected,trading_allowed,message,last_seen FROM terminal_status WHERE login='123456'"
+                "SELECT connected,trading_allowed,last_ea_connected,message,last_seen "
+                "FROM terminal_status WHERE login='123456'"
             ).fetchone()
         self.assertFalse(row["connected"])
         self.assertFalse(row["trading_allowed"])
+        self.assertTrue(row["last_ea_connected"])
         self.assertEqual(row["last_seen"], previous)
         self.assertIn("waiting for a fresh EA heartbeat", row["message"])
 
@@ -886,9 +900,149 @@ class BridgeTests(unittest.TestCase):
         payload = json.loads(body)
         self.assertEqual(status, 200)
         self.assertEqual(payload["state"], "disconnected")
+        self.assertFalse(payload["last_ea_connected"])
         self.assertEqual(payload["balance"], 5423.75)
         self.assertEqual(payload["currency"], "USD")
         self.assertIsNotNone(payload["balance_updated_at"])
+
+    def test_fresh_probe_confirms_login_and_balance_but_not_copying(self):
+        self.provision()
+        now = time.time()
+        with bridge.db_session() as db:
+            db.execute(
+                "INSERT INTO terminal_status(login,connected,trading_allowed,ever_connected,last_seen,message,server,"
+                "balance,balance_updated_at,currency,margin_mode) VALUES(?,0,0,1,?,'',?,100,?,'USD','hedging')",
+                ("123456", now - 120, "DerivSVG-Server-02", now - 120),
+            )
+            db.execute(
+                "INSERT INTO mt5_probe_balance(login,balance,currency,server,checked_at) VALUES(?,?,?,?,?)",
+                ("123456", 444.25, "USD", "DerivSVG-Server-02", now),
+            )
+
+        status, body = self.request("/v1/status?login=123456", token=BRIDGE_KEY)
+        payload = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["mt5_login_confirmed"])
+        self.assertFalse(payload["terminal_connected"])
+        self.assertFalse(payload["copying_ready"])
+        self.assertEqual(payload["state"], "copier_delayed")
+        self.assertEqual(payload["balance"], 444.25)
+        self.assertEqual(payload["balance_source"], "mt5_probe")
+        self.assertEqual(payload["balance_updated_at"], now)
+        self.assertIn("Copying is not confirmed", payload["message"])
+
+    def test_stale_positive_ea_heartbeat_preserves_connection_until_explicit_disconnect(self):
+        self.provision()
+        now = time.time()
+        with bridge.db_session() as db:
+            db.execute(
+                "INSERT INTO terminal_status(login,connected,trading_allowed,ever_connected,last_ea_connected,"
+                "last_seen,message,server,balance,balance_updated_at,currency,margin_mode) "
+                "VALUES(?,0,0,1,1,?,'Bridge restarted; waiting for a fresh EA heartbeat.',?,100,?,'USD','hedging')",
+                ("123456", now - 120, "DerivSVG-Server-02", now - 120),
+            )
+
+        status, body = self.request("/v1/status?login=123456", token=BRIDGE_KEY)
+        payload = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["terminal_connected"])
+        self.assertTrue(payload["last_ea_connected"])
+        self.assertEqual(payload["state"], "heartbeat_delayed")
+        self.assertEqual(payload["balance"], 100)
+
+        status, _ = self.request("/v1/terminal/status", "POST", "test-ea-token", {
+            "login": "123456", "server": "DerivSVG-Server-02",
+        })
+        self.assertEqual(status, 400)
+        status, body = self.request("/v1/status?login=123456", token=BRIDGE_KEY)
+        self.assertTrue(json.loads(body)["last_ea_connected"])
+
+        self.request("/v1/terminal/status", "POST", "test-ea-token", {
+            "login": "123456", "connected": False, "server": "DerivSVG-Server-02",
+        })
+        status, body = self.request("/v1/status?login=123456", token=BRIDGE_KEY)
+        payload = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["last_ea_connected"])
+        self.assertEqual(payload["state"], "disconnected")
+
+    def test_stale_probe_does_not_override_last_known_ea_balance(self):
+        self.provision()
+        now = time.time()
+        with bridge.db_session() as db:
+            db.execute(
+                "INSERT INTO terminal_status(login,connected,trading_allowed,ever_connected,last_seen,message,server,"
+                "balance,balance_updated_at,currency,margin_mode) VALUES(?,0,0,1,?,'',?,100,?,'USD','hedging')",
+                ("123456", now - 600, "DerivSVG-Server-02", now - 600),
+            )
+            db.execute(
+                "INSERT INTO mt5_probe_balance(login,balance,currency,server,checked_at) VALUES(?,?,?,?,?)",
+                ("123456", 444.25, "USD", "DerivSVG-Server-02", now - bridge.PROBE_FRESH_SEC - 1),
+            )
+
+        status, body = self.request("/v1/status?login=123456", token=BRIDGE_KEY)
+        payload = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["mt5_login_confirmed"])
+        self.assertEqual(payload["state"], "disconnected")
+        self.assertEqual(payload["balance"], 100)
+        self.assertEqual(payload["balance_source"], "ea")
+
+    def test_metrics_endpoint_returns_cached_snapshot_only_to_authenticated_clients(self):
+        snapshot = {"sampled_at": time.time(), "host": {"cpu_percent": 12.5}, "terminals": {}}
+        with bridge._health_snapshot_lock:
+            bridge._health_snapshot = snapshot
+        with patch.object(bridge.tm, "running_logins", side_effect=AssertionError("request must not scan processes")):
+            self.assertEqual(self.request("/v1/metrics", token="wrong-key")[0], 401)
+            status, body = self.request("/v1/metrics", token=BRIDGE_KEY)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), snapshot)
+
+    def test_client_status_does_not_scan_terminal_processes_synchronously(self):
+        self.provision()
+        with patch.object(bridge.tm, "cached_running_logins", return_value=None), \
+             patch.object(bridge.tm, "running_logins", side_effect=AssertionError("request must not scan processes")):
+            status, _ = self.request("/v1/status?login=123456", token=BRIDGE_KEY)
+        self.assertEqual(status, 200)
+
+    def test_health_snapshot_separates_fresh_stale_and_copy_ready_accounts(self):
+        self.provision(login="123456")
+        self.provision(login="234567")
+        self.provision(login="345678")
+        now = time.time()
+        with bridge.db_session() as db:
+            db.execute(
+                "INSERT INTO terminal_status(login,connected,trading_allowed,ever_connected,last_seen,server,"
+                "balance,currency,margin_mode) VALUES('123456',1,1,1,?,'DerivSVG-Server-02',100,'USD','hedging')",
+                (now,),
+            )
+            db.execute(
+                "INSERT INTO terminal_status(login,connected,trading_allowed,ever_connected,last_seen,server,"
+                "balance,currency,margin_mode) VALUES('234567',0,0,1,?,'DerivSVG-Server-02',100,'USD','hedging')",
+                (now,),
+            )
+            db.execute(
+                "INSERT INTO terminal_status(login,connected,trading_allowed,ever_connected,last_seen,server,"
+                "balance,currency,margin_mode) VALUES('345678',1,1,1,?,'DerivSVG-Server-02',100,'USD','hedging')",
+                (now - 600,),
+            )
+        slots_root = Path(self.temp_dir.name) / "terminals"
+        slot_a = slots_root / "Slot001"
+        slot_b = slots_root / "Slot002"
+        other_terminal = Path(self.temp_dir.name) / "master"
+        with patch.object(bridge.tm, "TERMINALS_DIR", slots_root), \
+             patch.object(bridge.tm, "running_terminal_details", return_value=[
+                 ("123456", bridge.tm.normalize_folder(str(slot_a))),
+                 ("123456", bridge.tm.normalize_folder(str(slot_b))),
+                 ("987654", bridge.tm.normalize_folder(str(other_terminal))),
+             ]):
+            snapshot = bridge._collect_health_snapshot()
+        self.assertEqual(snapshot["terminals"]["ea_connected_accounts"], 1)
+        self.assertEqual(snapshot["terminals"]["copying_ready_accounts"], 1)
+        self.assertEqual(snapshot["terminals"]["ea_stale_accounts"], 1)
+        self.assertEqual(snapshot["terminals"]["ea_reported_disconnected_accounts"], 1)
+        self.assertEqual(snapshot["terminals"]["running_terminals"], 3)
+        self.assertEqual(snapshot["terminals"]["duplicate_managed_login_slots"], 1)
 
     def test_netting_account_is_connected_but_not_copy_ready(self):
         self.provision()

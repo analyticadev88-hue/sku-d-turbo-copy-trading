@@ -73,7 +73,7 @@ $pythonMinor = [int]$Matches[2]
 if ($pythonMajor -lt 3 -or ($pythonMajor -eq 3 -and $pythonMinor -lt 10)) {
     throw "Python 3.10 or newer is required; detected $($pythonVersionText.Trim())."
 }
-Write-Host "Using $($pythonVersionText.Trim()) via $($pythonCommand.Name)." -ForegroundColor Green
+Write-Host "Using $($pythonVersionText.Trim()) via $($pythonCommand.Source)." -ForegroundColor Green
 
 # --- SkuD terminal infrastructure (seed once on the VPS, see README) ---
 # Defaults match the runbook: master terminal at C:\skud\mt5-master.
@@ -124,9 +124,35 @@ Write-Host 'Bridge is loopback-only at http://127.0.0.1:8765; Caddy serves it ov
 Write-Host 'Keep this window open.'
 Write-Host ''
 
-& $pythonCommand.Source @pythonArguments .\bridge.py
-if ($LASTEXITCODE -ne 0) {
-    throw "Bridge exited with code $LASTEXITCODE."
+$probeProcess = $null
+& $pythonCommand.Source @pythonArguments -c 'import MetaTrader5' 2>$null
+if ($LASTEXITCODE -eq 0) {
+    try {
+        $checkerPath = Join-Path $PSScriptRoot 'mt5_checker.py'
+        $checkerArguments = @($pythonArguments) + @($checkerPath)
+        $probeProcess = Start-Process -FilePath $pythonCommand.Source -ArgumentList $checkerArguments `
+            -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru
+        Write-Host 'Started the read-only MT5 balance checker in the background. See logs\mt5-checker.log.'
+    } catch {
+        Write-Warning "Could not start the read-only MT5 checker; the bridge will continue without it. $($_.Exception.Message)"
+    }
+} else {
+    $pythonInvocation = '"' + $pythonCommand.Source + '"'
+    if ($pythonArguments.Count -gt 0) {
+        $pythonInvocation += ' ' + ($pythonArguments -join ' ')
+    }
+    Write-Warning "MetaTrader5 Python package is not installed for this interpreter; read-only balance checks are unavailable. Install it with: $pythonInvocation -m pip install MetaTrader5"
+}
+
+try {
+    & $pythonCommand.Source @pythonArguments .\bridge.py
+    if ($LASTEXITCODE -ne 0) {
+        throw "Bridge exited with code $LASTEXITCODE."
+    }
+} finally {
+    if ($probeProcess -and -not $probeProcess.HasExited) {
+        Stop-Process -Id $probeProcess.Id -ErrorAction SilentlyContinue
+    }
 }
 } catch {
     Write-Host ''

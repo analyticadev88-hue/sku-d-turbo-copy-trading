@@ -19,6 +19,7 @@ import math
 import os
 import re
 import sqlite3
+import shutil
 import subprocess
 import threading
 import time
@@ -47,6 +48,7 @@ SYMBOL_RE = re.compile(r"^[A-Za-z0-9._ ()-]{1,64}$")
 LOGIN_RE = re.compile(r"^\d{4,20}$")
 MENTOR_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
 HEARTBEAT_STALE_SEC = 30
+PROBE_FRESH_SEC = 300
 CLOSE_STATUSES = {"closed", "failed"}
 # Accounts below this balance cannot cover even the smallest copy trade; they
 # are treated like zero-balance accounts (paused, rotation-checked) instead of
@@ -73,6 +75,15 @@ _DB_INIT_LOCK = threading.Lock()
 _INITIALIZED_DB_PATHS: set[str] = set()
 _DEACTIVATION_LOCKS = {}
 _DEACTIVATION_LOCKS_GUARD = threading.Lock()
+_health_snapshot_lock = threading.Lock()
+_health_snapshot: dict | None = None
+_health_started_at = time.time()
+_system_times_previous: tuple[int, int] | None = None
+_health_running_terminals: int | None = None
+_health_duplicate_managed_slots: int | None = None
+_health_terminal_scan_ok: bool | None = None
+_health_terminal_sampled_at: float | None = None
+_health_last_process_scan = 0.0
 
 
 def _deactivation_lock(login: str):
@@ -139,6 +150,7 @@ def _initialize_db(path: Path) -> sqlite3.Connection:
             connected INTEGER NOT NULL,
             trading_allowed INTEGER NOT NULL DEFAULT 0,
             ever_connected INTEGER NOT NULL DEFAULT 0,
+            last_ea_connected INTEGER NOT NULL DEFAULT 0,
             last_seen REAL NOT NULL,
             message TEXT NOT NULL DEFAULT '',
             server TEXT NOT NULL DEFAULT '',
@@ -154,6 +166,9 @@ def _initialize_db(path: Path) -> sqlite3.Connection:
     if "ever_connected" not in status_columns:
         connection.execute("ALTER TABLE terminal_status ADD COLUMN ever_connected INTEGER NOT NULL DEFAULT 0")
         connection.execute("UPDATE terminal_status SET ever_connected=connected")
+    if "last_ea_connected" not in status_columns:
+        connection.execute("ALTER TABLE terminal_status ADD COLUMN last_ea_connected INTEGER NOT NULL DEFAULT 0")
+        connection.execute("UPDATE terminal_status SET last_ea_connected=connected")
     if "server" not in status_columns:
         connection.execute("ALTER TABLE terminal_status ADD COLUMN server TEXT NOT NULL DEFAULT ''")
     if "balance" not in status_columns:
@@ -164,6 +179,15 @@ def _initialize_db(path: Path) -> sqlite3.Connection:
         connection.execute("ALTER TABLE terminal_status ADD COLUMN currency TEXT NOT NULL DEFAULT ''")
     if "margin_mode" not in status_columns:
         connection.execute("ALTER TABLE terminal_status ADD COLUMN margin_mode TEXT NOT NULL DEFAULT ''")
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS mt5_probe_balance (
+            login TEXT PRIMARY KEY,
+            balance REAL NOT NULL,
+            currency TEXT NOT NULL DEFAULT '',
+            server TEXT NOT NULL DEFAULT '',
+            checked_at REAL NOT NULL
+        )"""
+    )
     connection.execute(
         """CREATE TABLE IF NOT EXISTS prices (
             login TEXT NOT NULL,
@@ -1079,6 +1103,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/health":
             return self._send(200, {"status": "ok", "service": "SkuD MT5 bridge"})
+        if parsed.path == "/v1/metrics":
+            if not client_authed(self.headers.get("Authorization", "")):
+                return self._send(401, {"error": "Unauthorized"})
+            with _health_snapshot_lock:
+                snapshot = _health_snapshot
+            if snapshot is None:
+                return self._send(503, {"error": "Health metrics are warming up."})
+            return self._send(200, snapshot)
         if parsed.path == "/v1/status":
             if not client_authed(self.headers.get("Authorization", "")):
                 return self._send(401, {"error": "Unauthorized"})
@@ -1092,13 +1124,24 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     if not account:
                         return self._send(404, {"error": "Unknown MT5 student account."})
                     row = db.execute(
-                        "SELECT connected,trading_allowed,ever_connected,last_seen,message,server,balance,"
+                        "SELECT connected,trading_allowed,ever_connected,last_ea_connected,last_seen,message,server,balance,"
                         "balance_updated_at,currency,margin_mode "
                         "FROM terminal_status WHERE login=?", (login,)
+                    ).fetchone()
+                    probe = db.execute(
+                        "SELECT balance,currency,server,checked_at FROM mt5_probe_balance WHERE login=?",
+                        (login,),
                     ).fetchone()
                     server_matches = bool(row and row["server"] == account["server"])
                     heartbeat_fresh = bool(row and now - row["last_seen"] < HEARTBEAT_STALE_SEC)
                     connected = bool(row and row["connected"] and server_matches and heartbeat_fresh)
+                    last_ea_connected = bool(row and row["last_ea_connected"] and server_matches)
+                    probe_fresh = bool(
+                        probe
+                        and 0 <= now - probe["checked_at"] < PROBE_FRESH_SEC
+                        and probe["server"].casefold() == account["server"].casefold()
+                    )
+                    mt5_login_confirmed = connected or probe_fresh
                     margin_mode = row["margin_mode"] if row else ""
                     mode_known = margin_mode in {"hedging", "netting", "exchange"}
                     trading_allowed = (
@@ -1128,6 +1171,18 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     elif connected:
                         state = "connected"
                         message = row["message"] or f"MT5 login confirmed on {row['server']}."
+                    elif probe_fresh:
+                        state = "copier_delayed"
+                        message = (
+                            "MT5 login was confirmed by a read-only check, but the SkuD copier "
+                            "heartbeat is delayed. Copying is not confirmed."
+                        )
+                    elif last_ea_connected:
+                        state = "heartbeat_delayed"
+                        message = (
+                            "The last EA update confirmed MT5 connected, but no newer heartbeat "
+                            "has arrived. Showing the last known connection and balance."
+                        )
                     elif row and row["ever_connected"]:
                         state = "disconnected"
                         message = "MT5 was connected before but is now disconnected. Check the terminal's broker connection."
@@ -1146,12 +1201,44 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         and not account["asleep"]
                         and not connected
                     ):
-                        running = tm.running_logins()
-                        if login not in running:
+                        running = tm.cached_running_logins()
+                        if running is not None and login not in running:
                             readiness_error = _mentor_readiness_error(account, running=running, now=now)
                             if readiness_error:
                                 state = "waiting_for_mentor"
                                 message = f"Waiting for SkuD Turbo: {readiness_error}"
+                    use_probe_balance = bool(
+                        probe_fresh
+                        and (
+                            not row
+                            or row["balance_updated_at"] is None
+                            or probe["checked_at"] > row["balance_updated_at"]
+                        )
+                    )
+                    balance = (
+                        float(probe["balance"])
+                        if use_probe_balance
+                        else float(row["balance"])
+                        if row and (
+                            row["balance_updated_at"] is not None or row["currency"]
+                        )
+                        else None
+                    )
+                    balance_updated_at = (
+                        probe["checked_at"]
+                        if use_probe_balance
+                        else row["balance_updated_at"]
+                        if row
+                        else None
+                    )
+                    currency = (
+                        probe["currency"]
+                        if use_probe_balance
+                        else row["currency"]
+                        if row
+                        else ""
+                    )
+                    balance_source = "mt5_probe" if use_probe_balance else "ea" if balance is not None else None
                     issue = db.execute(
                         "SELECT status,COALESCE(result_message,'') AS result_message,created_at FROM orders "
                         "WHERE login=? AND status IN ('rejected','failed') AND created_at>? "
@@ -1161,6 +1248,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     return self._send(200, {
                         "login": login,
                         "terminal_connected": connected,
+                        "last_ea_connected": last_ea_connected,
+                        "mt5_login_confirmed": mt5_login_confirmed,
                         "trading_allowed": trading_allowed,
                         "copying_ready": copying_ready,
                         "margin_mode": margin_mode,
@@ -1169,16 +1258,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         "expected_server": account["server"],
                         "reported_server": row["server"] if row else "",
                         "last_seen": row["last_seen"] if row else None,
-                        "balance_updated_at": row["balance_updated_at"] if row else None,
+                        "balance_updated_at": balance_updated_at,
+                        "balance_source": balance_source,
                         "message": message,
-                        "balance": (
-                            float(row["balance"])
-                            if row and (
-                                row["balance_updated_at"] is not None or row["currency"]
-                            )
-                            else None
-                        ),
-                        "currency": row["currency"] if row else "",
+                        "balance": balance,
+                        "currency": currency,
                     })
                 count = db.execute("SELECT COUNT(*) AS c FROM accounts WHERE is_active=1").fetchone()["c"]
             return self._send(200, {"status": "ok", "service": "SkuD MT5 bridge", "active_accounts": count})
@@ -2393,7 +2477,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
             try:
                 status = self._read_json()
                 login = str(status.get("login", ""))
-                connected = bool(status.get("connected"))
+                connected_value = status.get("connected")
+                if not isinstance(connected_value, bool):
+                    return self._send(400, {"error": "connected must be a boolean."})
+                connected = connected_value
                 message = str(status.get("message", ""))[:200]
                 server = str(status.get("server", ""))[:128]
                 margin_mode = str(status.get("margin_mode", "")).strip().lower()
@@ -2423,10 +2510,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     "SELECT connected,ever_connected FROM terminal_status WHERE login=?", (login,)
                 ).fetchone()
                 db.execute(
-                    "INSERT INTO terminal_status(login,connected,trading_allowed,ever_connected,last_seen,message,server,balance,currency,margin_mode,balance_updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+                    "INSERT INTO terminal_status(login,connected,trading_allowed,ever_connected,last_ea_connected,last_seen,message,server,balance,currency,margin_mode,balance_updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(login) DO UPDATE SET connected=excluded.connected,last_seen=excluded.last_seen,"
                     "trading_allowed=excluded.trading_allowed,ever_connected=MAX(terminal_status.ever_connected,excluded.connected),"
+                    "last_ea_connected=excluded.last_ea_connected,"
                     "message=excluded.message,server=excluded.server,"
                     "balance=CASE WHEN excluded.connected=1 THEN excluded.balance ELSE terminal_status.balance END,"
                     "balance_updated_at=CASE WHEN excluded.connected=1 THEN excluded.balance_updated_at "
@@ -2434,7 +2522,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     "currency=CASE WHEN excluded.connected=1 THEN excluded.currency ELSE terminal_status.currency END,"
                     "margin_mode=CASE WHEN excluded.margin_mode IN ('hedging','netting','exchange') "
                     "THEN excluded.margin_mode ELSE terminal_status.margin_mode END",
-                    (login, int(connected), int(trading_allowed), int(connected), heartbeat_at,
+                    (login, int(connected), int(trading_allowed), int(connected), int(connected), heartbeat_at,
                      message, server, balance, currency, margin_mode, heartbeat_at),
                 )
             if connected and mentor_account:
@@ -3047,6 +3135,198 @@ def _log_daily_summary() -> None:
             LOG.error("Daily summary failed: %s", error)
 
 
+def _host_metrics() -> dict:
+    global _system_times_previous
+    metrics = {
+        "cpu_percent": None,
+        "memory_total_bytes": None,
+        "memory_available_bytes": None,
+        "disk_total_bytes": None,
+        "disk_free_bytes": None,
+    }
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        class FileTime(ctypes.Structure):
+            _fields_ = [("low", wintypes.DWORD), ("high", wintypes.DWORD)]
+
+        class MemoryStatus(ctypes.Structure):
+            _fields_ = [
+                ("length", wintypes.DWORD),
+                ("memory_load", wintypes.DWORD),
+                ("total_phys", ctypes.c_ulonglong),
+                ("available_phys", ctypes.c_ulonglong),
+                ("total_page_file", ctypes.c_ulonglong),
+                ("available_page_file", ctypes.c_ulonglong),
+                ("total_virtual", ctypes.c_ulonglong),
+                ("available_virtual", ctypes.c_ulonglong),
+                ("available_extended_virtual", ctypes.c_ulonglong),
+            ]
+
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            idle, kernel, user = FileTime(), FileTime(), FileTime()
+            get_system_times = kernel32.GetSystemTimes
+            get_system_times.argtypes = [
+                ctypes.POINTER(FileTime), ctypes.POINTER(FileTime), ctypes.POINTER(FileTime),
+            ]
+            get_system_times.restype = wintypes.BOOL
+            if not get_system_times(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+                raise OSError(ctypes.get_last_error(), "GetSystemTimes failed")
+
+            def filetime_value(value: FileTime) -> int:
+                return (value.high << 32) | value.low
+
+            idle_value = filetime_value(idle)
+            total_value = filetime_value(kernel) + filetime_value(user)
+            previous = _system_times_previous
+            if previous:
+                total_delta = total_value - previous[0]
+                idle_delta = idle_value - previous[1]
+                if total_delta > 0:
+                    metrics["cpu_percent"] = round(
+                        max(0.0, min(100.0, 100.0 * (total_delta - idle_delta) / total_delta)), 1
+                    )
+            _system_times_previous = (total_value, idle_value)
+
+            memory = MemoryStatus()
+            memory.length = ctypes.sizeof(memory)
+            get_memory_status = kernel32.GlobalMemoryStatusEx
+            get_memory_status.argtypes = [ctypes.POINTER(MemoryStatus)]
+            get_memory_status.restype = wintypes.BOOL
+            if not get_memory_status(ctypes.byref(memory)):
+                raise OSError(ctypes.get_last_error(), "GlobalMemoryStatusEx failed")
+            metrics["memory_total_bytes"] = int(memory.total_phys)
+            metrics["memory_available_bytes"] = int(memory.available_phys)
+        except (AttributeError, OSError) as error:
+            LOG.warning("Could not sample Windows host metrics: %s", error)
+
+    try:
+        disk = shutil.disk_usage(DB_PATH.parent)
+        metrics["disk_total_bytes"] = disk.total
+        metrics["disk_free_bytes"] = disk.free
+    except OSError as error:
+        LOG.warning("Could not sample bridge database disk usage: %s", error)
+    return metrics
+
+
+def _collect_health_snapshot() -> dict:
+    global _health_snapshot, _health_running_terminals, _health_duplicate_managed_slots
+    global _health_terminal_scan_ok
+    global _health_terminal_sampled_at, _health_last_process_scan
+    now = time.time()
+    host = _host_metrics()
+    with db_session() as db:
+        accounts = db.execute(
+            """SELECT COUNT(*) AS active_accounts,
+                COALESCE(SUM(CASE WHEN a.asleep=1 THEN 1 ELSE 0 END),0) AS sleeping_accounts,
+                COALESCE(SUM(CASE WHEN a.asleep=0 AND ts.connected=1 AND ts.last_seen>=?
+                    AND ts.server=a.server THEN 1 ELSE 0 END),0) AS ea_connected_accounts,
+                COALESCE(SUM(CASE WHEN a.asleep=0 AND ts.connected=1 AND ts.trading_allowed=1
+                    AND ts.margin_mode='hedging' AND ts.last_seen>=? AND ts.server=a.server
+                    THEN 1 ELSE 0 END),0) AS copying_ready_accounts,
+                COALESCE(SUM(CASE WHEN a.asleep=0
+                    AND (ts.login IS NULL OR ts.last_seen<?)
+                    THEN 1 ELSE 0 END),0) AS ea_stale_accounts,
+                COALESCE(SUM(CASE WHEN a.asleep=0 AND ts.last_seen>=?
+                    AND (ts.connected=0 OR ts.server!=a.server)
+                    THEN 1 ELSE 0 END),0) AS ea_reported_disconnected_accounts
+                FROM accounts a LEFT JOIN terminal_status ts ON ts.login=a.login
+                WHERE a.is_active=1""",
+            (
+                now - HEARTBEAT_STALE_SEC,
+                now - HEARTBEAT_STALE_SEC,
+                now - HEARTBEAT_STALE_SEC,
+                now - HEARTBEAT_STALE_SEC,
+            ),
+        ).fetchone()
+        probe_count = db.execute(
+            """SELECT COUNT(*) AS c FROM accounts a JOIN mt5_probe_balance p ON p.login=a.login
+                WHERE a.role='student' AND a.is_active=1 AND a.asleep=0
+                    AND p.checked_at>? AND lower(p.server)=lower(a.server)""",
+            (now - PROBE_FRESH_SEC,),
+        ).fetchone()["c"]
+        queued_orders = db.execute(
+            "SELECT COUNT(*) AS c FROM orders WHERE status='queued'"
+        ).fetchone()["c"]
+
+    with _health_snapshot_lock:
+        terminal_count = _health_running_terminals
+        duplicate_managed_slots = _health_duplicate_managed_slots
+        terminal_scan_ok = _health_terminal_scan_ok
+        terminal_sampled_at = _health_terminal_sampled_at
+    snapshot = {
+        "sampled_at": now,
+        "uptime_seconds": max(0, int(now - _health_started_at)),
+        "host": host,
+        "terminals": {
+            **dict(accounts),
+            "mt5_probe_confirmed_accounts": int(probe_count),
+            "queued_orders": int(queued_orders),
+            "running_terminals": terminal_count,
+            "duplicate_managed_login_slots": duplicate_managed_slots,
+            "terminal_process_scan_ok": terminal_scan_ok,
+            "terminal_process_sampled_at": terminal_sampled_at,
+        },
+    }
+    with _health_snapshot_lock:
+        _health_snapshot = snapshot
+    if now - _health_last_process_scan >= 300:
+        _health_last_process_scan = now
+        try:
+            running_details = tm.running_terminal_details(ttl=0)
+        except RuntimeError as error:
+            LOG.warning("Could not sample running terminal count: %s", error)
+            snapshot = {
+                **snapshot,
+                "terminals": {
+                    **snapshot["terminals"],
+                    "terminal_process_scan_ok": False,
+                },
+            }
+            with _health_snapshot_lock:
+                _health_terminal_scan_ok = False
+                _health_snapshot = snapshot
+        else:
+            managed_root = tm.normalize_folder(str(tm.TERMINALS_DIR))
+            managed_prefix = managed_root.rstrip("\\") + "\\"
+            managed_login_folders: dict[str, set[str]] = {}
+            for login, folder in running_details:
+                if login and (folder == managed_root or folder.startswith(managed_prefix)):
+                    managed_login_folders.setdefault(login, set()).add(folder)
+            duplicate_managed_slots = sum(
+                len(folders) - 1 for folders in managed_login_folders.values() if len(folders) > 1
+            )
+            terminal_sampled_at = time.time()
+            snapshot = {
+                **snapshot,
+                "terminals": {
+                    **snapshot["terminals"],
+                    "running_terminals": len(running_details),
+                    "duplicate_managed_login_slots": duplicate_managed_slots,
+                    "terminal_process_scan_ok": True,
+                    "terminal_process_sampled_at": terminal_sampled_at,
+                },
+            }
+            with _health_snapshot_lock:
+                _health_running_terminals = len(running_details)
+                _health_duplicate_managed_slots = duplicate_managed_slots
+                _health_terminal_scan_ok = True
+                _health_terminal_sampled_at = terminal_sampled_at
+                _health_snapshot = snapshot
+    return snapshot
+
+
+def _health_metrics_loop() -> None:
+    while True:
+        try:
+            _collect_health_snapshot()
+        except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
+            LOG.warning("Health metrics sample failed: %s", error)
+        time.sleep(30)
+
+
 def main() -> None:
     logging.basicConfig(
         level=os.environ.get("SKUD_LOG_LEVEL", "INFO").upper(),
@@ -3066,6 +3346,7 @@ def main() -> None:
     logging.getLogger().addHandler(file_handler)
     LOG.info("Logging to %s (rotates daily at midnight, keeps 30 days).", log_dir / "bridge.log")
     threading.Thread(target=_log_daily_summary, daemon=True).start()
+    threading.Thread(target=_health_metrics_loop, name="skud-health-metrics", daemon=True).start()
     summarize_deliveries(backfill=True)
     threading.Thread(target=_delivery_summary_loop, daemon=True).start()
     classify_zero_balance_sleepers()

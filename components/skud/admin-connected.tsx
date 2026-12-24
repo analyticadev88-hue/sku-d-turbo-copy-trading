@@ -11,6 +11,7 @@ type ConnectedAccount = {
   is_active: boolean
   terminal_running: boolean
   ea_connected: boolean
+  copying_ready?: boolean | null
   balance: number | null
   currency: string
   last_seen: number | null
@@ -376,10 +377,14 @@ export function AdminConnected() {
                   </span>
                 )}
               </div>
-              <div className="mt-3 grid grid-cols-3 gap-2 text-xs">
+              <div className="mt-3 grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
                 <p className={account.terminal_running ? 'text-[#4bb543]' : 'text-amber-300'}>
                   <span className="block text-[9px] font-extrabold uppercase tracking-[0.1em] text-white/40">MT5</span>
                   {account.terminal_running ? 'Running' : 'Not running'}
+                </p>
+                <p className={account.copying_ready === true ? 'text-[#4bb543]' : 'text-amber-300'}>
+                  <span className="block text-[9px] font-extrabold uppercase tracking-[0.1em] text-white/40">Copier</span>
+                  {account.copying_ready === true ? 'Ready' : account.copying_ready === false ? 'Not ready' : 'Unconfirmed'}
                 </p>
                 <p className={(account.balance ?? 0) > 0 ? 'text-white' : 'text-white/50'}>
                   <span className="block text-[9px] font-extrabold uppercase tracking-[0.1em] text-white/40">Balance</span>
@@ -390,8 +395,8 @@ export function AdminConnected() {
                   {heartbeatAge(account.last_seen)}
                 </p>
               </div>
-              {(account.state === 'login_unverified' || account.state === 'waiting_for_mentor') && account.message && (
-                <p className={`mt-2 text-[10px] leading-relaxed ${account.state === 'waiting_for_mentor' ? 'text-amber-300' : 'text-primary/90'}`}>
+              {account.copying_ready !== true && account.message && (
+                <p className={`mt-2 text-[10px] leading-relaxed ${account.state === 'waiting_for_mentor' || account.copying_ready === false ? 'text-amber-300' : 'text-primary/90'}`}>
                   {account.message}
                 </p>
               )}

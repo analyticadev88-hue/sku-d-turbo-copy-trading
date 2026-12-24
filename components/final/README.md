@@ -227,6 +227,38 @@ Keep the Caddy and bridge windows open. The master terminal is a template only;
 leave it closed while student slots are operating. Do not run `start-all.ps1` a
 second time while services are already running.
 
+### Read-only MT5 balance checks and server health
+
+The admin app's **Health** tab reads a cached bridge snapshot. Host CPU, memory,
+and disk are sampled in a background thread every 30 seconds; the running
+terminal count is scanned every five minutes. The HTTP request only returns the
+last completed snapshot. The scan also counts duplicate logins across managed
+slots. These metrics do not include account credentials or trade details.
+
+The read-only balance checker starts automatically when the bridge's Python
+environment can import the Windows `MetaTrader5` package. The launcher reports
+the exact Python executable it uses. Install the package into that interpreter
+before starting `start-bridge.ps1` (for example, `python.exe -m pip install
+MetaTrader5`, or `py.exe -3 -m pip install MetaTrader5` when the launcher uses
+the Python launcher). If it is unavailable, the bridge continues and prints the
+matching install command, but the checker will not run.
+
+It considers all active, unpaused student accounts after the EA heartbeat has
+been stale for 90 seconds, checks at most three already-running managed
+terminals per 30-second pass, and retries an account no more often than every
+two minutes. Its balance is stored separately and is used by client status for
+up to five minutes. A probe confirms a recent MT5 login and balance; it does not
+prove that the EA can copy trades or set `copying_ready`. The client continues
+to show **Connected** when either the probe confirms the broker login or the
+last EA heartbeat confirmed a connection. Copier readiness and its explanation
+are shown in the admin's Connected view, not on the client dashboard.
+
+The MetaTrader5 Python API's `initialize()` can start a terminal if the detected
+terminal exits between the process check and the API call; the checker does not
+request a launch and checks the exact slot first, but this race cannot be ruled
+out by the Python API. Do not treat a broker login or balance as proof that the
+EA can copy trades.
+
 ### Deploying a bridge-only update without restarting MT5
 
 The `admin` branch's `components\final` directory is the VPS bridge bundle.

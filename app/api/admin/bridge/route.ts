@@ -25,13 +25,16 @@ export async function GET(request: Request) {
 
   const url = new URL(request.url)
   const path = url.searchParams.get('path')?.trim() ?? ''
-  if (path !== 'accounts') {
+  const bridgePath = path === 'accounts' ? '/v1/accounts'
+    : path === 'metrics' ? '/v1/metrics'
+      : null
+  if (!bridgePath) {
     return jsonError('Unsupported bridge path.', 400)
   }
 
   let response: Response
   try {
-    response = await fetch(`${config.base}/v1/accounts`, {
+    response = await fetch(`${config.base}${bridgePath}`, {
       headers: { Authorization: `Bearer ${config.key}` },
       cache: 'no-store',
       signal: AbortSignal.timeout(10_000),

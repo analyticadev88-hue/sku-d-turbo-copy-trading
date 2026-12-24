@@ -112,6 +112,8 @@ if MENTOR_CHART_TEMPLATE:
     LOG.debug("Mentor chart template: %s", MENTOR_CHART_TEMPLATE)
 
 _running_cache: tuple[set[str], float] = (set(), 0.0)
+_running_folders_cache: tuple[set[str], float] = (set(), 0.0)
+_running_details_cache: tuple[list[tuple[str, str]], float] = ([], 0.0)
 _running_lock = threading.Lock()
 _last_launch = 0.0
 
@@ -167,6 +169,93 @@ def running_logins(ttl: float = 10.0) -> set[str]:
     return set(logins)
 
 
+def cached_running_logins(max_age: float = 60.0) -> set[str] | None:
+    """Return the most recent process snapshot without starting a process scan."""
+    now = time.time()
+    with _running_lock:
+        cached, cached_at = _running_cache
+        if cached_at <= 0 or now - cached_at > max_age:
+            return None
+        return set(cached)
+
+
+def running_terminal_folders(ttl: float = 10.0) -> set[str]:
+    """Normalized folders of MT5 terminals currently running."""
+    global _running_folders_cache
+    now = time.time()
+    with _running_lock:
+        cached, cached_at = _running_folders_cache
+        if now - cached_at < ttl:
+            return set(cached)
+    ps_cmd = (
+        "Get-CimInstance Win32_Process -Filter \"name='terminal64.exe'\" | "
+        "ForEach-Object { if ($_.ExecutablePath) { Split-Path $_.ExecutablePath -Parent } }"
+    )
+    folders: set[str] = set()
+    try:
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"Could not inspect running MT5 terminals: {error}") from error
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise RuntimeError(
+            "Could not inspect running MT5 terminals"
+            + (f": {detail}" if detail else f" (PowerShell exited with code {result.returncode})")
+        )
+    folders.update(normalize_folder(line.strip()) for line in result.stdout.splitlines() if line.strip())
+    with _running_lock:
+        _running_folders_cache = (folders, time.time())
+    return set(folders)
+
+
+def running_terminal_details(ttl: float = 10.0) -> list[tuple[str, str]]:
+    """Return each running terminal's startup login, if available, and folder."""
+    global _running_details_cache
+    now = time.time()
+    with _running_lock:
+        cached, cached_at = _running_details_cache
+        if now - cached_at < ttl:
+            return list(cached)
+    ps_cmd = (
+        "Get-CimInstance Win32_Process -Filter \"name='terminal64.exe'\" | ForEach-Object { "
+        "if ($_.ExecutablePath) { "
+        "$folder = Split-Path $_.ExecutablePath -Parent; $login = ''; "
+        "$ini = Join-Path $folder 'startup.ini'; "
+        "if (Test-Path $ini) { "
+        "$m = (Get-Content $ini -Raw | Select-String 'Login=(\\d+)').Matches; "
+        "if ($m) { $login = $m[0].Groups[1].Value } }; "
+        '"$login|$folder" } }'
+    )
+    details: list[tuple[str, str]] = []
+    try:
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"Could not inspect running MT5 terminals: {error}") from error
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise RuntimeError(
+            "Could not inspect running MT5 terminals"
+            + (f": {detail}" if detail else f" (PowerShell exited with code {result.returncode})")
+        )
+    for line in result.stdout.splitlines():
+        login, separator, folder = line.strip().partition("|")
+        if separator and folder.strip():
+            details.append((login if login.isdigit() else "", normalize_folder(folder.strip())))
+    with _running_lock:
+        _running_details_cache = (details, time.time())
+    return list(details)
+
+
 def stop_managed_terminals(timeout_sec: int = 15) -> None:
     """Close terminals launched from the managed SkuD slots directory only."""
     root = str(TERMINALS_DIR.resolve()).replace("'", "''").rstrip("\\") + "\\"
@@ -191,9 +280,11 @@ def stop_managed_terminals(timeout_sec: int = 15) -> None:
     )
     if result.returncode != 0:
         raise RuntimeError(result.stdout.strip() or result.stderr.strip() or "Could not close every managed MT5 terminal.")
-    global _running_cache
+    global _running_cache, _running_folders_cache, _running_details_cache
     with _running_lock:
         _running_cache = (set(), 0.0)
+        _running_folders_cache = (set(), 0.0)
+        _running_details_cache = ([], 0.0)
 
 
 def stop_account_terminal(folder_path: str, timeout_sec: int = 15) -> None:
@@ -222,9 +313,11 @@ def stop_account_terminal(folder_path: str, timeout_sec: int = 15) -> None:
     )
     if result.returncode != 0:
         raise RuntimeError(result.stdout.strip() or result.stderr.strip() or "Could not close the account MT5 terminal.")
-    global _running_cache
+    global _running_cache, _running_folders_cache, _running_details_cache
     with _running_lock:
         _running_cache = (set(), 0.0)
+        _running_folders_cache = (set(), 0.0)
+        _running_details_cache = ([], 0.0)
 
 
 def assign_slot(used_folders: set[str]) -> Path:
