@@ -104,7 +104,8 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
     : loginInvalid ? 'Invalid account'
     : liveStatus?.state === 'connected' || hasConfirmedBalance ? 'Connected'
     : liveStatus?.state === 'sleeping' ? 'Paused'
-    : liveStatus?.state === 'disconnected' || liveStatus?.state === 'not_confirmed' ? 'Reconnecting…'
+    : liveStatus?.state === 'disconnected' ? 'Reconnecting…'
+    : liveStatus?.state === 'not_confirmed' ? 'Not confirmed'
     : 'Checking…'
   const statusColor = statusLabel === 'Connected' ? 'text-[#4bb543]'
     : statusLabel === 'Invalid account' ? 'text-[#e52f49]'
@@ -155,7 +156,14 @@ export function Dashboard({ preview = false, membershipExpiresAt }: DashboardPro
             return
           }
         } else if (active) {
-          setLiveStatus(result)
+          setLiveStatus((previousStatus) => {
+            const wasConfirmedConnected = previousStatus?.terminal_connected === true ||
+              previousStatus?.state === 'connected'
+            if (wasConfirmedConnected && result.state === 'not_confirmed') {
+              return previousStatus
+            }
+            return result
+          })
           setStatusRefreshError(null)
         }
       } catch (error) {
@@ -515,7 +523,7 @@ function HomeView({
         {accountConnected && !preview && statusLabel === 'Paused' && liveAccount && (
           <FundsRecheck account={liveAccount} />
         )}
-        {accountConnected && !preview && statusLabel === 'Reconnecting…' && liveAccount && (
+        {accountConnected && !preview && liveStatus?.state === 'disconnected' && liveAccount && (
           <div className="mt-3 flex flex-wrap items-center gap-2 px-1">
             <button
               type="button"
