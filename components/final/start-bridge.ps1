@@ -125,8 +125,19 @@ Write-Host 'Keep this window open.'
 Write-Host ''
 
 $probeProcess = $null
-& $pythonCommand.Source @pythonArguments -c 'import MetaTrader5' 2>$null
-if ($LASTEXITCODE -eq 0) {
+$checkerImportOutput = $null
+$checkerImportSucceeded = $false
+$savedErrorActionPreference = $ErrorActionPreference
+try {
+    # Windows PowerShell can promote native stderr to a terminating error when
+    # ErrorActionPreference is Stop; a missing optional module must not stop the bridge.
+    $ErrorActionPreference = 'Continue'
+    $checkerImportOutput = & $pythonCommand.Source @pythonArguments -c 'import MetaTrader5' 2>&1
+    $checkerImportSucceeded = $LASTEXITCODE -eq 0
+} finally {
+    $ErrorActionPreference = $savedErrorActionPreference
+}
+if ($checkerImportSucceeded) {
     try {
         $checkerPath = Join-Path $PSScriptRoot 'mt5_checker.py'
         $checkerArguments = @($pythonArguments) + @($checkerPath)
@@ -141,7 +152,11 @@ if ($LASTEXITCODE -eq 0) {
     if ($pythonArguments.Count -gt 0) {
         $pythonInvocation += ' ' + ($pythonArguments -join ' ')
     }
-    Write-Warning "MetaTrader5 Python package is not installed for this interpreter; read-only balance checks are unavailable. Install it with: $pythonInvocation -m pip install MetaTrader5"
+    $importDetail = ($checkerImportOutput | Out-String).Trim()
+    Write-Warning "MetaTrader5 Python package could not be imported; read-only balance checks are unavailable. Install or repair it with: $pythonInvocation -m pip install MetaTrader5"
+    if ($importDetail) {
+        Write-Warning $importDetail
+    }
 }
 
 try {
