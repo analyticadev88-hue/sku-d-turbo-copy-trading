@@ -15,12 +15,14 @@ type ServerPaySummary = {
   unpaidCount: number
   threshold: number
   showModal: boolean
+  modalVariant: 'payment_due' | 'insufficient_funds'
 }
 
 export function ServerPayModal() {
   const [summary, setSummary] = useState<ServerPaySummary | null>(null)
   const [checking, setChecking] = useState(false)
   const [checked, setChecked] = useState(false)
+  const [dismissed, setDismissed] = useState(false)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [remindLater, setRemindLater] = useState(false)
 
@@ -40,7 +42,9 @@ export function ServerPayModal() {
 
   const load = useCallback(async () => {
     try {
-      setSummary(await fetchSummary())
+      const nextSummary = await fetchSummary()
+      setSummary(nextSummary)
+      if (nextSummary.showModal) setDismissed(false)
       setErrorMessage(null)
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : 'Could not recheck server payment status.')
@@ -64,10 +68,16 @@ export function ServerPayModal() {
   async function recheckPayment() {
     setChecking(true)
     setChecked(false)
+    setDismissed(false)
     setErrorMessage(null)
     try {
-      setSummary(await fetchSummary())
-      setChecked(true)
+      const nextSummary = await fetchSummary()
+      setSummary(nextSummary)
+      if (nextSummary.unpaidCount < nextSummary.threshold) {
+        setDismissed(true)
+      } else {
+        setChecked(true)
+      }
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : 'Could not recheck server payment status.')
     } finally {
@@ -75,13 +85,12 @@ export function ServerPayModal() {
     }
   }
 
-  if ((!summary?.showModal && !checked) || remindLater) return null
+  const insufficientFundsNotice = summary?.modalVariant === 'insufficient_funds'
+  if ((!summary?.showModal && !checked) || dismissed || (!insufficientFundsNotice && remindLater)) return null
 
-  const paymentStatus = summary?.showModal
-    ? `Server records still show ${summary.unpaidCount} approved students without server-payment coverage.`
-    : summary && summary.unpaidCount === 0
-      ? 'Server records show no approved students awaiting server-payment coverage.'
-      : `No full ${summary?.threshold}-student server batch is currently due (${summary?.unpaidCount} approved students are awaiting coverage).`
+  const paymentStatus = summary
+    ? `Payment verification is still pending. Server records show ${summary.unpaidCount} approved students without server-payment coverage.`
+    : ''
 
   return (
     <Dialog open onOpenChange={() => {}}>
@@ -92,16 +101,16 @@ export function ServerPayModal() {
         <DialogHeader className="items-center text-center">
           <CreditCard className="size-8 text-primary" aria-hidden="true" />
           <DialogTitle className="text-xl font-extrabold text-white">
-            {summary?.showModal ? 'Server payment due' : 'Server payment status'}
+            {insufficientFundsNotice ? 'Insufficient funds' : 'Server payment due'}
           </DialogTitle>
           <DialogDescription className="text-white/55">
-            {summary?.showModal
-              ? `The ${summary.threshold}-student server batch is ready for payment. After updating your card, recheck the server records below.`
-              : 'The server records have been rechecked.'}
+            {insufficientFundsNotice
+              ? 'The automatic charge for server hosting was declined due to insufficient funds. Please update your payment method to maintain continuity of your licensing service.'
+              : `The ${summary?.threshold}-student server batch is ready for payment. After updating your card, recheck the server records below.`}
           </DialogDescription>
         </DialogHeader>
         <p className="mt-1 text-center text-xs leading-relaxed text-white/45">
-          Rechecking only reads the server records; it does not mark students paid or verify a card charge.
+          “Card updated” checks server records only; it does not charge your card or confirm a payment.
         </p>
         {checked && summary && (
           <p role="status" className="mt-2 rounded-md border border-white/10 bg-white/5 px-3 py-2.5 text-xs leading-relaxed text-white/75">
@@ -121,21 +130,13 @@ export function ServerPayModal() {
         >
           {checking ? 'Checking status…' : 'Card updated'}
         </button>
-        {summary?.showModal ? (
+        {summary?.modalVariant === 'payment_due' && (
           <button
             type="button"
             onClick={() => setRemindLater(true)}
             className="inline-flex min-h-10 w-full items-center justify-center rounded-md border border-white/15 px-4 text-[10px] font-extrabold uppercase tracking-[0.1em] text-white/60 transition-colors hover:border-white/35 hover:text-white"
           >
             Remind me later
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={() => setChecked(false)}
-            className="inline-flex min-h-10 w-full items-center justify-center rounded-md border border-white/15 px-4 text-[10px] font-extrabold uppercase tracking-[0.1em] text-white/60 transition-colors hover:border-white/35 hover:text-white"
-          >
-            Done
           </button>
         )}
       </DialogContent>

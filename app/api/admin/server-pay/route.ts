@@ -1,6 +1,9 @@
 import { prisma } from '@/lib/prisma'
 import { requireAdmin } from '@/lib/admin-guard'
 
+// Switch this value before pushing to choose the admin server-payment notice.
+const SERVER_PAY_MODAL_VARIANT: 'payment_due' | 'insufficient_funds' = 'insufficient_funds'
+
 function jsonError(error: string, status: number) {
   return Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } })
 }
@@ -11,6 +14,7 @@ function serverPayConfig() {
   return {
     threshold: Number.isFinite(threshold) && threshold > 0 ? threshold : 30,
     pricePerStudent: Number.isFinite(pricePerStudent) && pricePerStudent > 0 ? pricePerStudent : 13,
+    modalVariant: SERVER_PAY_MODAL_VARIANT,
   }
 }
 
@@ -21,7 +25,7 @@ export async function GET(request: Request) {
   const access = await requireAdmin(request)
   if ('error' in access) return access.error
 
-  const { threshold, pricePerStudent } = serverPayConfig()
+  const { threshold, pricePerStudent, modalVariant } = serverPayConfig()
 
   try {
     const unpaidCount = await prisma.user.count({
@@ -33,6 +37,7 @@ export async function GET(request: Request) {
         unpaidCount,
         threshold,
         pricePerStudent,
+        modalVariant,
         batchSize,
         totalDue: batchSize * pricePerStudent,
         showModal: unpaidCount >= threshold,
