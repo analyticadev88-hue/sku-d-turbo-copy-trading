@@ -105,7 +105,7 @@ export function ServerPayModal() {
           </DialogTitle>
           <DialogDescription className="text-white/55">
             {insufficientFundsNotice
-              ? 'The automatic charge for server hosting was declined due to insufficient funds. Please update your payment method to maintain continuity of your licensing service.'
+              ? 'The automatic charge for your MT5 API licence was declined due to insufficient funds. Please update your payment method to avoid interruption to your MT5 API licensing service.'
               : `The ${summary?.threshold}-student server batch is ready for payment. After updating your card, recheck the server records below.`}
           </DialogDescription>
         </DialogHeader>
