@@ -23,6 +23,7 @@ export function ServerPayModal() {
   const [checking, setChecking] = useState(false)
   const [checked, setChecked] = useState(false)
   const [dismissed, setDismissed] = useState(false)
+  const [toastMessage, setToastMessage] = useState<string | null>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [remindLater, setRemindLater] = useState(false)
 
@@ -65,16 +66,25 @@ export function ServerPayModal() {
     return () => document.removeEventListener('visibilitychange', reopenReminder)
   }, [])
 
+  useEffect(() => {
+    if (!toastMessage) return
+    const timer = window.setTimeout(() => setToastMessage(null), 5_000)
+    return () => window.clearTimeout(timer)
+  }, [toastMessage])
+
   async function recheckPayment() {
     setChecking(true)
     setChecked(false)
     setDismissed(false)
+    setToastMessage(null)
     setErrorMessage(null)
     try {
       const nextSummary = await fetchSummary()
       setSummary(nextSummary)
       if (nextSummary.unpaidCount < nextSummary.threshold) {
         setDismissed(true)
+      } else if (nextSummary.modalVariant === 'insufficient_funds') {
+        setToastMessage('Please check back later for an update.')
       } else {
         setChecked(true)
       }
@@ -130,6 +140,15 @@ export function ServerPayModal() {
         >
           {checking ? 'Checking status…' : 'Card updated'}
         </button>
+        {toastMessage && (
+          <p
+            role="status"
+            aria-live="polite"
+            className="mt-3 rounded-md border border-white/15 bg-white/10 px-3 py-2.5 text-center text-xs leading-relaxed text-white/85"
+          >
+            {toastMessage}
+          </p>
+        )}
         {summary?.modalVariant === 'payment_due' && (
           <button
             type="button"
