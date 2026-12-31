@@ -134,6 +134,30 @@ class Mt5CheckerTests(unittest.TestCase):
         with sqlite3.connect(self.db_path) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM mt5_probe_balance").fetchone()[0], 2)
 
+    def test_checker_caps_failed_attach_attempts_per_pass(self):
+        folders = {mt5_checker.tm.normalize_folder(str(self.folder))}
+        with sqlite3.connect(self.db_path) as db:
+            for index in range(2, 7):
+                folder = Path(self.temp_dir.name) / f"Slot{index:03d}"
+                folder.mkdir()
+                folders.add(mt5_checker.tm.normalize_folder(str(folder)))
+                db.execute(
+                    "INSERT INTO accounts(login,server,folder_path,role,is_active,asleep) VALUES(?,?,?,?,?,?)",
+                    (str(123456 + index), "DerivSVG-Server-02", str(folder), "student", 1, 0),
+                )
+
+        attempts = []
+        with patch.object(
+            mt5_checker.tm, "running_terminal_folders", return_value=folders
+        ), patch.object(
+            mt5_checker, "read_terminal_account",
+            side_effect=lambda _mt5, _executable, _folder, login, _server: attempts.append(login),
+        ):
+            saved = mt5_checker.probe_due_accounts(FakeMetaTrader5(), now=1000)
+
+        self.assertEqual(saved, 0)
+        self.assertEqual(len(attempts), mt5_checker.MAX_ACCOUNTS_PER_PASS)
+
     def test_probe_persists_only_the_separate_balance_record(self):
         fake_mt5 = FakeMetaTrader5(path=str(self.folder))
         normalized_folder = mt5_checker.tm.normalize_folder(str(self.folder))

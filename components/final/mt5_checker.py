@@ -146,13 +146,12 @@ def probe_due_accounts(
             )
         except Exception:
             LOG.exception("Read-only MT5 check failed for login %s.", login)
-            continue
-        if result is None:
-            continue
-        checked_at = time.time()
-        _save_probe_balance(result, checked_at)
-        saved += 1
-        LOG.info("Read-only MT5 check confirmed login %s.", login)
+            result = None
+        if result is not None:
+            checked_at = time.time()
+            _save_probe_balance(result, checked_at)
+            saved += 1
+            LOG.info("Read-only MT5 check confirmed login %s.", login)
         if attempts >= MAX_ACCOUNTS_PER_PASS:
             break
     return saved
