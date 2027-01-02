@@ -7,6 +7,7 @@ import { Activity, Cable, CreditCard, Download, LineChart, ReceiptText, ScrollTe
 import { getBrowserSupabase } from '@/lib/supabase'
 import { DerivMark } from './deriv-logo'
 import { AdminClients } from './admin-clients'
+import { AdminAnalysis } from './admin-analysis'
 import { AdminConnected } from './admin-connected'
 import { AdminHealth } from './admin-health'
 import { AdminLogs } from './admin-logs'
@@ -16,7 +17,7 @@ import { AdminTrade } from './admin-trade'
 import { AdminTrades } from './admin-trades'
 import { ServerPayModal } from './server-pay-modal'
 
-export type AdminTab = 'home' | 'clients' | 'subscriptions' | 'mt5' | 'connected' | 'trades' | 'logs' | 'health'
+export type AdminTab = 'home' | 'clients' | 'subscriptions' | 'mt5' | 'connected' | 'analysis' | 'trades' | 'logs' | 'health'
 
 const TABS: { id: AdminTab; label: string; icon: typeof LineChart }[] = [
   { id: 'home', label: 'Home', icon: LineChart },
@@ -24,6 +25,7 @@ const TABS: { id: AdminTab; label: string; icon: typeof LineChart }[] = [
   { id: 'subscriptions', label: 'Subs', icon: CreditCard },
   { id: 'mt5', label: 'MT5', icon: Cable },
   { id: 'connected', label: 'Connected', icon: Activity },
+  { id: 'analysis', label: 'Analysis', icon: Activity },
   { id: 'trades', label: 'Trades', icon: ReceiptText },
   { id: 'logs', label: 'Logs', icon: ScrollText },
   { id: 'health', label: 'Health', icon: Server },
@@ -163,6 +165,7 @@ export function AdminApp() {
         {tab === 'subscriptions' && <AdminSubscriptions />}
         {tab === 'mt5' && <AdminMt5 switchTab={setTab} />}
         {tab === 'connected' && <AdminConnected />}
+        {tab === 'analysis' && <AdminAnalysis />}
         {tab === 'trades' && <AdminTrades />}
         {tab === 'logs' && <AdminLogs />}
         {tab === 'health' && <AdminHealth />}

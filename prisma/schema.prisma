@@ -81,3 +81,9 @@ model PaymentOrder {
 
   @@index([userId, status])
 }
+
+model AnalysisPair {
+  id     String @id @default(cuid())
+  slot   Int    @unique
+  symbol String
+}
