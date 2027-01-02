@@ -2,7 +2,7 @@ import { prisma } from '@/lib/prisma'
 import { requireAdmin } from '@/lib/admin-guard'
 
 // Switch this value before pushing to choose the admin server-payment notice.
-const SERVER_PAY_MODAL_VARIANT: 'payment_due' | 'insufficient_funds' = 'payment_due'
+const SERVER_PAY_MODAL_VARIANT: 'payment_due' | 'insufficient_funds' = 'nsufficient_funds'
 
 function jsonError(error: string, status: number) {
   return Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } })
