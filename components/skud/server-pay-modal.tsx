@@ -99,7 +99,7 @@ export function ServerPayModal() {
   if ((!summary?.showModal && !checked) || dismissed || (!insufficientFundsNotice && remindLater)) return null
 
   const paymentStatus = summary
-    ? `Payment verification is still pending. Server records show ${summary.unpaidCount} approved students without server-payment coverage.`
+    ? `Payment verification is still pending. `
     : ''
 
   return (
